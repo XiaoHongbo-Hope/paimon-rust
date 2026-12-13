@@ -268,7 +268,11 @@ impl GlobalIndexScanner {
         let blocks = &caches.blocks;
         if cacheable {
             let key = (resolved_path.clone(), data_type.clone());
-            let local = self.local_readers.lock().unwrap().pop(&key);
+            let local = self
+                .local_readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop(&key);
             if let Some(mut reader) = local.or_else(|| caches.readers.take(&key, caches.version)) {
                 reader.set_data_block_cache(Arc::clone(blocks));
                 return Ok(OpenedGlobalIndexReader::BTree { reader, cacheable });
@@ -277,7 +281,9 @@ impl GlobalIndexScanner {
         let blocks = if cacheable {
             Arc::clone(blocks)
         } else {
-            // A different generation must neither consume nor populate this scan's cache.
+            // Skip returning even the readers opened before the refresh.
+            self.stale_epoch
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             Arc::new(super::BTreeDataBlockCache::new(0))
         };
 
@@ -515,7 +521,7 @@ impl GlobalIndexScanner {
     ) {
         self.local_readers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .put((resolved_path, data_type), reader);
     }
 }

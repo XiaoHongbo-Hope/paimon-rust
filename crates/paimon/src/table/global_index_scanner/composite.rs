@@ -152,7 +152,7 @@ impl GlobalIndexScanner {
                         unreachable!()
                     };
                     let queried = reader.query_composite(plan).await;
-                    if cacheable {
+                    if cacheable && queried.is_ok() {
                         self.return_reader(
                             entry.resolved_path(&self.table_path),
                             key_type.clone(),

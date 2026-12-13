@@ -54,13 +54,12 @@ use crate::{Error, Result};
 use lru::LruCache;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 #[cfg(test)]
-use std::sync::atomic::{
-    AtomicBool as TestAtomicBool, AtomicUsize as TestAtomicUsize, Ordering as TestOrdering,
-};
+use std::sync::atomic::{AtomicUsize as TestAtomicUsize, Ordering as TestOrdering};
 
 type BoxedCmp = Box<dyn Fn(&[u8], &[u8]) -> Result<Ordering> + Send + Sync>;
 
@@ -221,7 +220,7 @@ struct QueryIoProbe {
     predicate_queries: TestAtomicUsize,
     range_queries: TestAtomicUsize,
     btree_opens: TestAtomicUsize,
-    pause_on_enter: TestAtomicBool,
+    pause_on_enter: AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -290,6 +289,8 @@ pub(crate) struct GlobalIndexScanner {
     /// Keep readers available to sibling predicates regardless of the table
     /// budget. Return them in recency order when the scan finishes.
     local_readers: Mutex<LruCache<ReaderKey, BTreeIndexReader<BoxedCmp>>>,
+    /// A credential refresh observed by any branch invalidates pending returns.
+    stale_epoch: AtomicBool,
     /// Serialize use of each BTree reader across concurrent predicate branches.
     btree_file_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
@@ -332,7 +333,7 @@ impl Drop for GlobalIndexScanner {
         let Some(version) = self.btree_caches.version else {
             return;
         };
-        if version.reader_limit() == 0 || std::thread::panicking() {
+        if *self.stale_epoch.get_mut() || version.reader_limit() == 0 || std::thread::panicking() {
             return;
         }
         let Ok(local) = self.local_readers.get_mut() else {
@@ -558,6 +559,7 @@ impl GlobalIndexScanner {
             coverage_by_field,
             schema_fields: schema_fields.to_vec(),
             local_readers: Mutex::new(LruCache::unbounded()),
+            stale_epoch: AtomicBool::new(false),
             btree_file_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             query_io_probe: None,

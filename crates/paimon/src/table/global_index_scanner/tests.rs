@@ -2303,10 +2303,11 @@ async fn test_composite_prefers_fully_covering_leading_bitmap() {
     assert_eq!(result.unwrap(), vec![RowRange::new(105, 106)]);
 }
 
-#[tokio::test]
-async fn test_composite_interval_limit_keeps_suffix_scalar_index() {
-    let fields = two_field_schema_fields();
-    let key_type = DataType::Row(crate::spec::RowType::new(fields.clone()));
+async fn composite_fixture(
+    fields: &[DataField],
+    tuples: &[[i32; 2]],
+) -> (IndexManifestEntry, Vec<u8>, BTreeIndexMeta) {
+    let key_type = DataType::Row(crate::spec::RowType::new(fields.to_vec()));
     let composite_output = VecFileWrite::new();
     let mut composite_writer = BTreeIndexWriter::with_comparator(
         Box::new(composite_output.clone()),
@@ -2314,16 +2315,100 @@ async fn test_composite_interval_limit_keeps_suffix_scalar_index() {
         BlockCompressionType::None,
         make_key_comparator(&key_type),
     );
-    let tuples = [[0, 0], [0, 1], [1, 0], [1, 1]];
     for (id, [first, second]) in tuples.iter().enumerate() {
         let key = crate::btree::serialize_composite_key(
             &[Some(Datum::Int(*first)), Some(Datum::Int(*second))],
-            &fields,
+            fields,
         )
         .unwrap();
         composite_writer.write(Some(&key), id as i64).await.unwrap();
     }
     let composite_meta = composite_writer.finish().await.unwrap().meta;
+    let composite_bytes = composite_output.to_vec();
+    let mut composite = make_global_index_entry(
+        "composite.btree",
+        1,
+        0,
+        tuples.len() as i64 - 1,
+        &composite_meta,
+    );
+    composite.index_file.file_size = composite_bytes.len() as i64;
+    composite
+        .index_file
+        .global_index_meta
+        .as_mut()
+        .unwrap()
+        .extra_field_ids = Some(vec![2]);
+    (composite, composite_bytes, composite_meta)
+}
+
+#[tokio::test]
+async fn test_composite_discards_reader_on_block_read_error() {
+    struct FailDataBlock(bytes::Bytes);
+
+    #[async_trait::async_trait]
+    impl crate::io::FileRead for FailDataBlock {
+        async fn read(&self, range: std::ops::Range<u64>) -> Result<bytes::Bytes> {
+            if range.start == 0 {
+                return Err(Error::UnexpectedError {
+                    message: "injected block read failure".into(),
+                    source: None,
+                });
+            }
+            Ok(self.0.slice(range.start as usize..range.end as usize))
+        }
+    }
+
+    let fields = two_field_schema_fields();
+    let (entry, bytes, meta) = composite_fixture(&fields, &[[0, 0], [0, 1], [1, 0], [1, 1]]).await;
+    let entries = [entry];
+    let key_type = DataType::Row(crate::spec::RowType::new(fields.clone()));
+    let path = "memory:/test";
+    let file = format!("{path}/index/composite.btree");
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let bytes = bytes::Bytes::from(bytes);
+    io.new_output(&file)
+        .unwrap()
+        .write(bytes.clone())
+        .await
+        .unwrap();
+    let cache = Arc::new(SharedBTreeReaderCache::new());
+    let scan = || {
+        GlobalIndexScanner::create(&io, path, 1, i64::MAX, i64::MAX, &entries, &fields)
+            .unwrap()
+            .unwrap()
+            .with_reader_cache(Arc::clone(&cache), cache_version(0))
+    };
+    let scanner = scan();
+    let size = bytes.len() as u64;
+    let reader = BTreeIndexReader::open(
+        Box::new(FailDataBlock(bytes)),
+        size,
+        &meta,
+        make_key_comparator(&key_type),
+    )
+    .await
+    .unwrap();
+    scanner.return_reader(file.clone(), key_type, reader);
+    let predicate = Predicate::and(vec![int_eq("id", 0, 0), int_eq("value", 1, 1)]);
+    let error = scanner
+        .evaluate(&predicate)
+        .await
+        .err()
+        .expect("block read must fail");
+    assert!(error.to_string().contains("Global index query failed"));
+    drop(scanner);
+    assert!(!cache.contains_reader(&file));
+    let result = scan().evaluate(&predicate).await.unwrap().unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
+    assert!(cache.contains_reader(&file));
+}
+
+#[tokio::test]
+async fn test_composite_interval_limit_keeps_suffix_scalar_index() {
+    let fields = two_field_schema_fields();
+    let tuples = [[0, 0], [0, 1], [1, 0], [1, 1]];
+    let (composite, composite_bytes, _) = composite_fixture(&fields, &tuples).await;
     let scalar_output = VecFileWrite::new();
     let mut scalar_writer = BTreeIndexWriter::with_comparator(
         Box::new(scalar_output.clone()),
@@ -2342,18 +2427,9 @@ async fn test_composite_interval_limit_keeps_suffix_scalar_index() {
     let scalar_meta = scalar_writer.finish().await.unwrap().meta;
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join("index")).unwrap();
-    let composite_bytes = composite_output.to_vec();
     let scalar_bytes = scalar_output.to_vec();
     std::fs::write(tmp.path().join("index/composite.btree"), &composite_bytes).unwrap();
     std::fs::write(tmp.path().join("index/suffix.btree"), &scalar_bytes).unwrap();
-    let mut composite = make_global_index_entry("composite.btree", 1, 0, 3, &composite_meta);
-    composite.index_file.file_size = composite_bytes.len() as i64;
-    composite
-        .index_file
-        .global_index_meta
-        .as_mut()
-        .unwrap()
-        .extra_field_ids = Some(vec![2]);
     let mut scalar = make_global_index_entry("suffix.btree", 2, 0, 3, &scalar_meta);
     scalar.index_file.file_size = scalar_bytes.len() as i64;
     let entries = [composite, scalar];
@@ -4647,7 +4723,13 @@ async fn test_btree_provider_refresh_between_scan_and_open() {
         .0
         .clone();
     let parked = cache.take(&key, Some(cache_version(epoch))).unwrap();
+    let in_flight = scan(epoch);
+    in_flight.evaluate(&predicate).await.unwrap();
     provider.epoch.store(1, AtomicOrdering::SeqCst);
+    let result = in_flight.evaluate(&predicate).await.unwrap().unwrap();
+    assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
+    drop(in_flight);
+    assert!(cache.state.lock().unwrap().readers.is_empty());
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
     assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
     assert!(cache.state.lock().unwrap().readers.is_empty());
