@@ -126,13 +126,11 @@ impl RESTTokenFileIO {
             _ => self.refresh_token().await?,
         };
         let file_io = self.build_static_file_io(&token)?;
-        let generation = self
-            .state
-            .read()
-            .await
+        let mut state = self.state.write().await;
+        let generation = state
             .as_ref()
             .map_or(1, |state| state.generation.saturating_add(1));
-        *self.state.write().await = Some(TokenState {
+        *state = Some(TokenState {
             token,
             file_io: file_io.clone(),
             generation,

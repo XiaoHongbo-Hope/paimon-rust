@@ -2604,7 +2604,17 @@ impl<'a> PaimonTableScan<'a> {
             self.table.schema().fields(),
         )?;
         let core_options = CoreOptions::new(&resolved);
-        let budget = core_options.btree_index_cache_budget()?;
+        // The first selected field varies with the predicate. Only the table
+        // budget owns the shared pool. Different field budgets stay scan-local.
+        // A valid field override may mask an invalid table default.
+        let field_budget = core_options.btree_index_cache_budget()?;
+        let table_budget = self
+            .table
+            .schema()
+            .core_options()
+            .btree_index_cache_budget()
+            .ok();
+        let budget = table_budget.unwrap_or(field_budget);
         let evaluation = super::global_index_scanner::GlobalIndexEvaluation {
             file_io: self.table.file_io(),
             table_path: self.table.location().trim_end_matches('/'),
@@ -2627,9 +2637,10 @@ impl<'a> PaimonTableScan<'a> {
             next_row_id: snapshot.next_row_id(),
             data_ranges,
         };
-        // Other index families must not replace a warm field-specific BTree
-        // pool with the table default or refresh credentials for reader reuse.
-        let epoch = if !self.table.schema().core_options().query_auth_enabled()
+        // Skip credential resolution when the shared pool cannot be used.
+        let epoch = if table_budget.is_some()
+            && (budget.data_bytes > 0 || budget.reader_bytes.unwrap_or(0) > 0)
+            && !self.table.schema().core_options().query_auth_enabled()
             && index_entries.iter().any(|entry| {
                 entry.kind == FileKind::Add
                     && entry
@@ -6427,10 +6438,13 @@ mod tests {
     #[tokio::test]
     async fn btree_bitmap_scan_preserves_warm_field_cache() {
         let (table, entries, predicate, settings) = btree_budget_fixture().await;
-        let view = table.copy_with_options(HashMap::from([(
-            "fields.id.global-index.btree.index-options".into(),
-            r#"{"cache-size":"1 mb"}"#.into(),
-        )]));
+        let view = table.copy_with_options(HashMap::from([
+            ("btree-index.cache-size".into(), "1 mb".into()),
+            (
+                "fields.id.global-index.btree.index-options".into(),
+                r#"{"cache-size":"1 mb"}"#.into(),
+            ),
+        ]));
         let scan = PaimonTableScan::new(&view, None, vec![predicate], None, None, None);
         scan.evaluate_global_index_row_ranges(&diff_snapshot(1), &entries, settings, &[])
             .await
@@ -6505,6 +6519,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn btree_alternating_field_budgets_preserve_table_cache() {
+        let (table, entries, predicate, settings) = btree_budget_fixture().await;
+        let table = table.copy_with_options(HashMap::from([(
+            "fields.value.global-index.btree.index-options".into(),
+            r#"{"cache-size":"1 mb"}"#.into(),
+        )]));
+        let mut other = entries.clone();
+        let file = &mut other[0].index_file;
+        file.file_name = "second-column.index".into();
+        file.global_index_meta.as_mut().unwrap().index_field_id = table.schema().fields()[1].id();
+        table
+            .file_io()
+            .copy_file(
+                "memory:/budget/index/test.index",
+                "memory:/budget/index/second-column.index",
+            )
+            .await
+            .unwrap();
+        let filter = PredicateBuilder::new(table.schema().fields())
+            .equal("value", Datum::Int(20))
+            .unwrap();
+        let id = PaimonTableScan::new(&table, None, vec![predicate], None, None, None);
+        let value = PaimonTableScan::new(&table, None, vec![filter], None, None, None);
+        let snapshot = diff_snapshot(1);
+        for _ in 0..2 {
+            assert_eq!(
+                id.evaluate_global_index_row_ranges(&snapshot, &entries, settings, &[])
+                    .await
+                    .unwrap(),
+                Some(vec![RowRange::new(10, 10)])
+            );
+            let warm = table.btree_reader_cache.retained_bytes();
+            assert!(warm.0 > 0 && warm.1 > 0);
+            assert_eq!(
+                value
+                    .evaluate_global_index_row_ranges(&snapshot, &other, settings, &[])
+                    .await
+                    .unwrap(),
+                Some(vec![RowRange::new(10, 10)])
+            );
+            assert!(table
+                .btree_reader_cache
+                .contains_reader("memory:/budget/index/test.index"));
+            assert_eq!(table.btree_reader_cache.retained_bytes(), warm);
+        }
+    }
+
+    #[tokio::test]
+    async fn btree_copy_budget_preserves_original_cache() {
+        let (table, entries, predicate, settings) = btree_budget_fixture().await;
+        let snapshot = diff_snapshot(1);
+        let scan = PaimonTableScan::new(&table, None, vec![predicate.clone()], None, None, None);
+        scan.evaluate_global_index_row_ranges(&snapshot, &entries, settings, &[])
+            .await
+            .unwrap();
+        let warm = table.btree_reader_cache.retained_bytes();
+        assert!(warm.0 > 0 && warm.1 > 0);
+        for size in ["0", "1 mb"] {
+            let view = table.copy_with_options(HashMap::from([(
+                "btree-index.cache-size".into(),
+                size.into(),
+            )]));
+            let scan = PaimonTableScan::new(&view, None, vec![predicate.clone()], None, None, None);
+            assert_eq!(
+                scan.evaluate_global_index_row_ranges(&snapshot, &entries, settings, &[])
+                    .await
+                    .unwrap(),
+                Some(vec![RowRange::new(10, 10)])
+            );
+            assert_eq!(table.btree_reader_cache.retained_bytes(), warm);
+            assert!(!std::sync::Arc::ptr_eq(
+                &table.btree_reader_cache,
+                &view.btree_reader_cache
+            ));
+            assert_eq!(view.btree_reader_cache.retained_bytes().0 > 0, size != "0");
+        }
+        let unchanged = table.copy_with_options(HashMap::new());
+        assert!(std::sync::Arc::ptr_eq(
+            &table.btree_reader_cache,
+            &unchanged.btree_reader_cache
+        ));
     }
 
     fn diff_snapshot(snapshot_id: i64) -> Snapshot {

@@ -102,8 +102,14 @@ impl std::fmt::Debug for SharedBTreeReaderCache {
 
 impl SharedBTreeReaderCache {
     #[cfg(test)]
+    pub(super) fn contains_reader(&self, path: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.readers.iter().any(|((key, _), _)| key == path)
+    }
+
+    #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> (usize, usize) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             state.bytes,
             state
@@ -127,7 +133,7 @@ impl SharedBTreeReaderCache {
     // Select readers and blocks atomically: the same path can resolve to
     // different index contents after the storage credentials change.
     fn attach(&self, version: ReaderCacheVersion, blocks: &mut Arc<BTreeDataBlockCache>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = state.version {
             if version.epoch < active.epoch {
                 return;
@@ -139,7 +145,7 @@ impl SharedBTreeReaderCache {
                 return;
             }
         }
-        // A table copy can change either pool even without a credential refresh.
+        // Never reuse readers or blocks across incompatible versions.
         state.readers.clear();
         state.bytes = 0;
         state.version = Some(version);
@@ -151,7 +157,7 @@ impl SharedBTreeReaderCache {
         key: &ReaderKey,
         version: Option<ReaderCacheVersion>,
     ) -> Option<BTreeIndexReader<BoxedCmp>> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.version != version {
             return None;
         }
@@ -172,7 +178,7 @@ impl SharedBTreeReaderCache {
         if weight > max_bytes {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.version != version {
             return;
         }

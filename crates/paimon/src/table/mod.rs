@@ -737,6 +737,20 @@ impl Table {
         PostponeFixedBucketWriteBuilder::new(self)
     }
 
+    fn btree_cache_for_schema(
+        &self,
+        schema: &TableSchema,
+    ) -> Arc<global_index_scanner::SharedBTreeReaderCache> {
+        // Keep option validation at scan time, after field overrides are resolved.
+        if self.schema.core_options().btree_index_cache_budget().ok()
+            == schema.core_options().btree_index_cache_budget().ok()
+        {
+            Arc::clone(&self.btree_reader_cache)
+        } else {
+            Arc::new(global_index_scanner::SharedBTreeReaderCache::new())
+        }
+    }
+
     /// Create a copy of this table with extra options merged into the schema.
     ///
     /// This never switches the schema version; it corresponds to Java
@@ -760,12 +774,13 @@ impl Table {
                 || k == "scan.mode"
                 || k == "incremental-between-timestamp"
         });
+        let schema = self.schema.copy_with_options(extra);
         Self {
             file_io: self.file_io.clone(),
-            btree_reader_cache: Arc::clone(&self.btree_reader_cache),
+            btree_reader_cache: self.btree_cache_for_schema(&schema),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
-            schema: self.schema.copy_with_options(extra),
+            schema,
             schema_manager: self.schema_manager.clone(),
             branch: self.branch.clone(),
             branch_reference: self.branch_reference,
@@ -818,6 +833,7 @@ impl Table {
             .iter()
             .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
             return Ok(Self {
+                btree_reader_cache: self.btree_cache_for_schema(&schema),
                 schema,
                 travel_snapshot: if changed {
                     None
@@ -835,6 +851,7 @@ impl Table {
             schema_manager.with_branch(branch)
         };
         Ok(Self {
+            btree_reader_cache: self.btree_cache_for_schema(&schema),
             schema,
             schema_manager,
             branch: branch.to_string(),
@@ -1166,7 +1183,7 @@ impl Table {
         options.insert("branch".to_string(), branch.clone());
         Ok(Self {
             file_io: self.file_io.clone(),
-            btree_reader_cache: Arc::clone(&self.btree_reader_cache),
+            btree_reader_cache: self.btree_cache_for_schema(&schema),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
             schema: schema.copy_with_replaced_options(options),
