@@ -264,7 +264,7 @@ pub(crate) struct GlobalIndexScanner {
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
-    btree_data_block_cache: Arc<BTreeDataBlockCache>,
+    btree_caches: BTreeCaches,
     btree_data_block_cache_size: usize,
     bitmap_fallback_scan_max_size: i64,
     fm_read_options: FMReadOptions,
@@ -281,21 +281,39 @@ pub(crate) struct GlobalIndexScanner {
     coverage_by_field: HashMap<i32, Vec<RowRange>>,
     /// Schema fields for field_id lookup.
     schema_fields: Vec<DataField>,
-    /// Cache of opened BTree readers, keyed by resolved path and key type.
-    reader_cache: Arc<SharedBTreeReaderCache>,
-    reader_cache_version: Option<ReaderCacheVersion>,
     /// Serialize use of each BTree reader across concurrent predicate branches.
     btree_file_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     query_io_probe: Option<Arc<QueryIoProbe>>,
 }
 
+#[derive(Clone)]
+struct BTreeCaches {
+    blocks: Arc<BTreeDataBlockCache>,
+    readers: Arc<SharedBTreeReaderCache>,
+    version: Option<ReaderCacheVersion>,
+}
+
+impl BTreeCaches {
+    fn new(data_bytes: usize) -> Self {
+        Self {
+            blocks: Arc::new(BTreeDataBlockCache::new(data_bytes)),
+            readers: Arc::new(SharedBTreeReaderCache::new()),
+            version: None,
+        }
+    }
+
+    fn attach(&mut self, version: ReaderCacheVersion) {
+        self.readers.attach(version, &mut self.blocks);
+        self.version = Some(version);
+    }
+}
+
 struct FieldReadOptions {
     rtree: Option<Arc<crate::rtree::RTreeReadContext>>,
     btree_fallback: i64,
     bitmap_fallback: i64,
-    btree_cache: Arc<BTreeDataBlockCache>,
-    share_reader: bool,
+    btree_caches: BTreeCaches,
     fm_options: FMReadOptions,
     fm_context: Arc<FMReadContext>,
 }
@@ -493,7 +511,7 @@ impl GlobalIndexScanner {
             global_index_thread_num,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
-            btree_data_block_cache: Arc::new(BTreeDataBlockCache::new(btree_data_block_cache_size)),
+            btree_caches: BTreeCaches::new(btree_data_block_cache_size),
             btree_data_block_cache_size,
             bitmap_fallback_scan_max_size,
             fm_read_options,
@@ -505,8 +523,6 @@ impl GlobalIndexScanner {
             #[cfg(test)]
             coverage_by_field,
             schema_fields: schema_fields.to_vec(),
-            reader_cache: Arc::new(SharedBTreeReaderCache::new()),
-            reader_cache_version: None,
             btree_file_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             query_io_probe: None,
@@ -518,9 +534,8 @@ impl GlobalIndexScanner {
         cache: Arc<SharedBTreeReaderCache>,
         version: ReaderCacheVersion,
     ) -> Self {
-        cache.attach(version, &mut self.btree_data_block_cache);
-        self.reader_cache = cache;
-        self.reader_cache_version = Some(version);
+        self.btree_caches.readers = cache;
+        self.btree_caches.attach(version);
         self
     }
 
@@ -574,10 +589,7 @@ impl GlobalIndexScanner {
         entries: &[IndexManifestEntry],
     ) -> Result<Self> {
         let mut resolved = HashMap::new();
-        let mut btree_caches = HashMap::from([(
-            self.btree_data_block_cache_size,
-            Arc::clone(&self.btree_data_block_cache),
-        )]);
+        let mut btree_caches = HashMap::new();
         let mut fm_contexts = HashMap::from([(
             self.fm_read_options.cache_size,
             Arc::clone(&self.fm_read_context),
@@ -630,9 +642,6 @@ impl GlobalIndexScanner {
                         .then(|| core.btree_index_cache_budget())
                         .transpose()?;
                     let settings = Arc::new(FieldReadOptions {
-                        share_reader: self
-                            .reader_cache_version
-                            .is_none_or(|v| Some(v.budget) == budget),
                         rtree: (kind == "rtree")
                             .then(|| {
                                 crate::rtree::RTreeReadContext::from_options(&map).map(Arc::new)
@@ -648,15 +657,12 @@ impl GlobalIndexScanner {
                         } else {
                             self.bitmap_fallback_scan_max_size
                         },
-                        btree_cache: if let Some(budget) = budget {
-                            let size = budget.data_bytes;
-                            Arc::clone(
-                                btree_caches
-                                    .entry(size)
-                                    .or_insert_with(|| Arc::new(BTreeDataBlockCache::new(size))),
-                            )
-                        } else {
-                            Arc::clone(&self.btree_data_block_cache)
+                        btree_caches: match budget {
+                            Some(budget) => btree_caches
+                                .entry(budget)
+                                .or_insert_with(|| self.caches_for_budget(budget))
+                                .clone(),
+                            None => self.btree_caches.clone(),
                         },
                         fm_options: fm,
                         fm_context: Arc::clone(
@@ -679,6 +685,30 @@ impl GlobalIndexScanner {
             self.field_read_options.insert(path, settings);
         }
         Ok(self)
+    }
+
+    fn caches_for_budget(&self, budget: BTreeCacheBudget) -> BTreeCaches {
+        let Some(version) = self.btree_caches.version else {
+            let mut caches = self.btree_caches.clone();
+            if budget.data_bytes != self.btree_data_block_cache_size {
+                caches.blocks = Arc::new(BTreeDataBlockCache::new(budget.data_bytes));
+            }
+            return caches;
+        };
+        if version.budget == budget {
+            return self.btree_caches.clone();
+        }
+        // A different budget needs its own scan-local pool. Keep reader metadata
+        // and data blocks together so a zero priority ratio shares the same limit.
+        let mut caches = BTreeCaches::new(budget.data_bytes);
+        caches.attach(ReaderCacheVersion { budget, ..version });
+        caches
+    }
+
+    fn btree_caches_for_path(&self, path: &str) -> &BTreeCaches {
+        self.field_read_options
+            .get(path)
+            .map_or(&self.btree_caches, |s| &s.btree_caches)
     }
 
     fn field_options(&self, entry: &GlobalIndexEntry) -> Option<&FieldReadOptions> {

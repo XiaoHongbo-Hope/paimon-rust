@@ -348,7 +348,7 @@ pub fn bucket_dir_name(bucket: i32) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BTreeCacheBudget {
     pub(crate) data_bytes: usize,
     // None means the two caches share one pool (ratio 0).
