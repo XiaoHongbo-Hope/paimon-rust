@@ -41,11 +41,16 @@ and writes to ordinary Paimon tables can create them with `file.format=mosaic`.
 SQL support has two layers:
 
 - DataFusion provides the parser, query planner, optimizer, execution engine, expressions, scalar functions, aggregate functions, and window functions. SQL statements that `SQLContext` does not intercept are delegated to DataFusion. This includes the DataFusion SQL surface for `SELECT` queries, CTEs (including recursive CTEs), subqueries, joins including `LATERAL` joins, SQL lambda functions, grouping, `HAVING`, window clauses, `QUALIFY`, set operations, `ORDER BY`, `LIMIT`/`OFFSET`, `EXPLAIN`, information-schema commands such as `SHOW TABLES`, `DESCRIBE`, `COPY`, and ordinary `INSERT`.
-- Paimon-specific table management and row-level writes are implemented by `SQLContext`. This includes Paimon `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE TEMPORARY TABLE`, `CREATE TEMPORARY VIEW`, REST Catalog persistent `CREATE VIEW`, `DROP VIEW`, `CREATE FUNCTION`, and `DROP FUNCTION`, `DROP TEMPORARY TABLE` / `VIEW`, `INSERT OVERWRITE ... PARTITION`, `UPDATE`, `DELETE`, `TRUNCATE TABLE`, `ALTER TABLE ... ADD PARTITION`, `ALTER TABLE ... DROP PARTITION`, `SHOW PARTITIONS`, `MSCK REPAIR TABLE`, `ANALYZE TABLE`, `CALL sys.*`, Paimon time travel, and `SET` / `RESET 'paimon.*'`. `MERGE INTO` uses DataFusion's native planner and the Paimon table provider for execution.
+- Paimon-specific table management and row-level writes are implemented by `SQLContext`. This includes Paimon `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE MATERIALIZED VIEW`, `CREATE TEMPORARY TABLE`, `CREATE TEMPORARY VIEW`, REST Catalog persistent `CREATE VIEW`, `DROP VIEW`, `CREATE FUNCTION`, and `DROP FUNCTION`, `DROP TEMPORARY TABLE` / `VIEW`, `INSERT OVERWRITE ... PARTITION`, `UPDATE`, `DELETE`, `TRUNCATE TABLE`, `ALTER TABLE ... ADD PARTITION`, `ALTER TABLE ... DROP PARTITION`, `SHOW PARTITIONS`, `MSCK REPAIR TABLE`, `ANALYZE TABLE`, `CALL sys.*`, Paimon time travel, and `SET` / `RESET 'paimon.*'`. `MERGE INTO` uses DataFusion's native planner and the Paimon table provider for execution.
 
-Not every DataFusion DDL/DML statement maps to a Paimon table operation. For Paimon catalogs, `CREATE EXTERNAL TABLE`, `LOCATION`, `CREATE MATERIALIZED VIEW`, and persistent `CREATE TABLE AS SELECT` are rejected or not implemented. Persistent `CREATE FUNCTION` is supported only for the REST Catalog SQL scalar form documented below. DataFusion `COPY` can export query results to files; it does not create or commit Paimon table files.
+For Paimon catalogs, `CREATE EXTERNAL TABLE`, `LOCATION`, and persistent `CREATE TABLE AS SELECT` are unsupported. Persistent `CREATE FUNCTION` is supported only for the REST Catalog SQL scalar form documented below. DataFusion `COPY` exports query results to files outside a Paimon table commit.
 
 For the exact delegated SQL grammar, see the [DataFusion SQL Reference](https://datafusion.apache.org/user-guide/sql/index.html).
+
+For a top-level `SELECT` directly from one row-tracking table in a Paimon
+catalog, `SQLContext::sql` excludes the virtual `_ROW_ID` from plain `*` and
+`t.*` when the table provider exposes it. Data-evolution tables expose
+`_ROW_ID` for explicit reads such as `SELECT *, "_ROW_ID" FROM t`.
 
 ### SQL compatibility
 
@@ -296,7 +301,7 @@ Persistent `CREATE VIEW` and `DROP VIEW` are currently implemented by REST
 Catalog. `DROP VIEW` sends a direct delete request; `IF EXISTS` ignores only a
 missing-view response. Bare, two-part, and three-part names are supported, but
 only one target may be dropped per statement. Other catalog implementations may
-return `Unsupported`. `CREATE OR REPLACE VIEW`, materialized/secure views, view
+return `Unsupported`. `CREATE OR REPLACE VIEW`, secure views, view
 comments or options, vendor-specific create modifiers, persistent `ALTER VIEW`,
 and `DROP VIEW` modifiers such as `CASCADE`, `RESTRICT`, or `PURGE` are not
 supported.
@@ -452,8 +457,13 @@ Supply WKB bytes in the column's declared CRS on insert. Direct projections
 return Arrow binary fields with the `geoarrow.wkb` extension, CRS, and geography
 edge algorithm. Assignments copy the WKB bytes. The target column supplies the
 CRS and edge algorithm, so reproject the coordinates before inserting if needed.
-Equality compares WKB bytes, even across different CRSs. Spatial functions
-such as `ST_Intersects` require a separate spatial function provider.
+Equality compares WKB bytes, even across different CRSs.
+`ST_GeomFromText(text)` and `ST_Point(x, y)` construct planar geometry in the
+default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)`
+applies the geometry containment predicate in a shared planar CRS. A point on
+the boundary alone is outside the containment predicate. Supply untagged WKB
+in the same CRS as the other geometry. WKB with embedded SRIDs is rejected
+by `ST_Contains`.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
@@ -914,6 +924,52 @@ Unsupported syntax (will return an error):
 - `CREATE EXTERNAL TABLE`
 - `LOCATION`
 - `CREATE TABLE AS SELECT`
+
+### CREATE MATERIALIZED VIEW
+
+```sql
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name AS query;
+```
+
+`SQLContext` plans the query to derive the output schema and creates an empty,
+unpartitioned Parquet Data Evolution table with deletion vectors and
+`type=materialized-table`. The table stores the query in
+`materialized-table.definition-query`. It has no snapshot until Spark populates
+it. `IF NOT EXISTS` leaves an existing table or view untouched.
+
+Use persistent Paimon append source tables at their branch heads. A view over
+an ordinary append source can use a projection with an optional filter, a
+single-table `GROUP BY`, or a two-table inner equijoin. The other join input can
+be an ordinary append or a Data Evolution table. Ordinary append sources work
+with or without row tracking.
+Unqualified sources resolve in the materialized view's catalog and database.
+Use a query supported by both DataFusion and Paimon Spark materialized view
+refresh. Use explicit lowercase aliases and casts where the engines would infer
+different output names or types. Use backticks for quoted identifiers in the
+definition. Creation rejects double-quoted identifiers because Spark can
+interpret them as string literals during refresh.
+
+In DataFusion, register the materialized view over an existing append table
+named `events`.
+
+```sql
+CREATE MATERIALIZED VIEW IF NOT EXISTS paimon.my_db.event_ids AS
+SELECT id FROM events;
+```
+
+Connect Spark 4.1, 4.2, or 4.3 with the matching Paimon connector and Spark SQL
+extensions to the same catalog and warehouse. For ordinary append sources, use
+a connector build that includes [Apache Paimon #11670](https://github.com/apache/paimon/pull/11670).
+Run the first and subsequent refreshes in Spark.
+
+```sql
+REFRESH MATERIALIZED VIEW paimon.my_db.event_ids;
+```
+
+Spark validates the stored query and output schema before populating the table
+and records source snapshot progress in the refreshed snapshot. Query the
+materialized results with `SELECT` in either engine. Use `DROP TABLE` to remove
+the materialized view.
 
 ### Partitioned Tables
 
@@ -1516,6 +1572,7 @@ applies that setting if the name is unquoted and no exact match exists.
 |---|---|---|
 | `rollback` | `table, version, snapshot, tag` | `previous_snapshot_id` and `current_snapshot_id` as BIGINT |
 | `drop_partition` | `table, partitions...` | `OK` after committing the partition drop |
+| `add_global_index_shards` | `table, index_column, index_type, partitions, options` | Boolean `result` |
 | `create_function` | `function, inputParams, returnParams, deterministic, comment, options` | Boolean `result` |
 | `drop_function` | `function` | Boolean `result` |
 | `vector_search` | `table, vector_column, query_vector, top_k, projection` | Rows from the existing vector search table function |
@@ -1770,9 +1827,11 @@ Create a named tag from a snapshot:
 CALL sys.create_tag(table => 'paimon.my_db.my_table', tag => 'my_tag', snapshot_id => 1);
 ```
 
-`snapshot_id` is optional; omitting it uses the latest snapshot. The optional
-`time_retained` parameter accepts duration strings such as `'1d'`, `'12h'`, `'30min'`,
-or `'500ms'`. A duration string without a unit denotes milliseconds.
+Omitting `snapshot_id` uses the latest snapshot. An explicit ID checks the
+snapshot file first, then tags on the same branch if the file is missing. The
+optional `time_retained` parameter accepts duration strings such as `'1d'`,
+`'12h'`, `'30min'`, or `'500ms'`. A duration string without a unit denotes
+milliseconds.
 
 ```sql
 CALL sys.create_tag(
@@ -1783,16 +1842,10 @@ CALL sys.create_tag(
 );
 ```
 
-For filesystem-managed tables, specifying `time_retained` persists retention and
-tag creation time in the tag file. For example, `'1d'` appears as `PT24H` in the
-`time_retained` column of `$tags`. Omitting `time_retained` creates a tag without
-these metadata fields. This procedure does not automatically delete expired tags.
-
-For tables managed by a REST catalog, the tag is created through the catalog:
-`snapshot_id` and `time_retained` are forwarded unchanged, and the server resolves
-the snapshot (the latest one when `snapshot_id` is omitted), validates retention,
-and stores the tag. The table's `tag/` directory is not read or written. An
-existing tag name fails with `Tag '...' already exists`, as for other tables.
+The procedure writes the tag file through the table's FileIO. Specifying
+`time_retained` records retention and creation time in the file. For example,
+`'1d'` appears as `PT24H` in the `time_retained` column of `$tags`. An existing
+tag name fails with `Tag '...' already exists`.
 
 ### replace_tag
 
@@ -1808,10 +1861,9 @@ CALL sys.replace_tag(
 ```
 
 `table` and `tag` are required. The tag must already exist. `snapshot_id` is an
-optional positive BIGINT; omitting it selects the latest live snapshot when the
-operation resolves its target. An explicit ID first resolves a live snapshot,
-then falls back to snapshots preserved by tags in the same branch if the live
-snapshot does not exist. Other snapshot read errors are returned. No suitable
+optional positive BIGINT. Omitting it uses the latest snapshot. An explicit ID
+checks the snapshot file first, then tags on the same branch if the file is
+missing. Other snapshot read errors are returned. No suitable
 snapshot causes an error without changing the tag. `snapshot` is not an alias
 for `snapshot_id`. Success returns one row with `result = 'OK'`.
 
@@ -1822,11 +1874,8 @@ creation time**: the tag is written as plain Snapshot JSON. It does not inherit
 the old TTL or apply a table's default tag retention. Argument, name, retention,
 and snapshot resolution errors leave the original tag file unchanged.
 
-Only non-REST FileStore tables and ordinary manual tags are supported. Format
-tables and engine-served table types are rejected. This procedure does not add
-branch-qualified SQL name resolution; an already resolved branch Table uses its
-own snapshot and tag managers. Automatic tag management and external tag
-callbacks are outside its scope.
+This procedure supports ordinary manual tags on FileStore tables. A branch
+table uses its own snapshot and tag directories.
 
 Replacement overwrites the tag metadata directly. It does not create a snapshot
 or clean up old snapshots, manifests, or data files, and it does not run tag
@@ -1889,10 +1938,8 @@ CALL sys.delete_tag(table => 'paimon.my_db.my_table', tag => 'my_tag');
 ```
 
 `tag` accepts a comma-separated list. Each name is trimmed, empty names are
-skipped, and missing tags are ignored. For tables managed by a REST catalog,
-each tag is deleted through the catalog, and the table's `tag/` directory is not
-read or written. Any other error stops the batch; earlier deletions are not
-rolled back.
+skipped, and missing tags are ignored. Each deletion removes the tag file.
+Any other error stops the batch. Earlier deletions still take effect.
 
 ### rename_tag
 
@@ -1902,8 +1949,8 @@ Rename a tag:
 CALL sys.rename_tag(table => 'paimon.my_db.my_table', tag => 'old_tag', target_tag => 'new_tag');
 ```
 
-The source tag must exist and the target tag must not. This procedure is not
-supported for tables managed by a REST catalog, which has no tag-rename endpoint.
+The procedure copies the source tag file to an unused name on the same branch,
+then deletes the source. The new file retains the snapshot and retention metadata.
 
 ### rollback_to
 
@@ -2101,16 +2148,32 @@ Build options are
 the configured ratio, the FM index safely declines evaluation and the normal
 source scan applies the predicate.
 
+Scans in one catalog can reuse validated partition directories and decoded FM
+blocks for immutable files with a stable storage identity. They share the
+`fm-index.read-cache-size` budget. The catalog retains only the most recently
+used nonzero budget. A change of budget leaves running scans on their original
+cache. Readers without a stable identity keep their blocks local to the scan.
+
 An R-tree indexes one planar `GEOMETRY` column. The arguments to
 `bbox_intersects(shape, min_x, min_y, max_x, max_y)` define a closed rectangle in
 the column's coordinate system. Touching envelopes match. Empty geometries have
 no envelope but still match `IS NOT NULL`. SQL returns null for a null argument.
-The reader and writer use the [Apache Paimon R-tree V1 file format](https://github.com/apache/paimon/blob/79b8ec4788e2cd8ed87b1745d5ca54aa8db0e293/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1). Exact shape intersection
-requires a separate geometry predicate.
+The reader and writer use the [Apache Paimon R-tree V1 footer format](https://github.com/apache/paimon/blob/0e4aa2a7b7fd48dc4287e72e93e62400f577b1c4/docs/docs/multimodal-table/global-index/rtree.mdx#file-format-version-1).
+Drop and rebuild R-tree indexes written with the earlier header format before
+querying them with this version. Exact shape intersection requires a separate
+geometry predicate.
+
+Each build shard with source rows produces one R-tree file. Null and empty
+geometries count toward the shard size. The build stages envelopes on disk and
+spills the Hilbert sort when it exceeds `write-buffer-size`.
 
 A bbox lookup in `fast` mode returns matches from indexed ranges. In `full` and
 `detail`, the scan also checks original geometries in uncovered ranges. A covered
 range with zero matches needs no additional scan.
+
+For manually managed indexes, run the R-tree build again after changing an
+indexed geometry with `global-index.column-update-action=IGNORE`. The build
+refreshes the affected ranges.
 
 Full-text global indexes support character-string columns and serve the
 [`full_text_search`](#full-text-search) function. The build splits the table's
@@ -2273,6 +2336,34 @@ Inspect committed index files with the `$table_indexes` system table:
 SELECT index_type, index_field_name, row_count, row_range_start, row_range_end
 FROM paimon.my_db.items$table_indexes;
 ```
+
+### add_global_index_shards
+
+Append vector shards for uncovered rows in partitions that already have a
+centroid index. Supply the existing vector column and index type. The optional
+`partitions` and `options` use the same syntax as `create_global_index`.
+Partition values may be quoted. An omitted, null, or blank `partitions`
+argument selects all partitions that have the centroid index.
+
+```sql
+CALL sys.add_global_index_shards(
+  table => 'my_db.items',
+  index_column => 'embedding',
+  index_type => 'ivf-flat',
+  partitions => 'dt="2026-10-10"'
+);
+```
+
+An adjacent batch extends the previous range in one commit and reuses its
+routing model and index files. A row-ID gap starts a separate range. An all-null
+batch extends coverage. The first batch with vectors trains a router for a
+previously all-null range.
+For an array column with an empty router, supply the dimension if it is absent
+from the table options. The call returns `true` on success and skips the commit
+when every row is covered.
+
+Rust and Python callers can use `append_shards()` on a global index build
+builder. It returns the number of newly written files.
 
 ### drop_global_index
 
@@ -2766,15 +2857,32 @@ SELECT approx_percentile(latency_ms, 0.95) FROM events;
 | `typeof(value)` | Returns SQL-style names for common scalar, array, map, struct and Variant types, including typed NULLs. Other Arrow types retain their Arrow type labels. |
 | `hex(value)` | Uppercase hexadecimal UTF-8/string or raw binary bytes; integer inputs use hexadecimal digits, with negative signed values represented as 64-bit two's complement. |
 | `unhex(text)` | Decodes case-insensitive hex. An odd number of digits is left-padded with zero; invalid hex returns NULL. |
+| `aes_encrypt(input, key[, mode[, padding[, iv[, aad]]]])`, `aes_decrypt(input, key[, mode[, padding[, aad]]])` | Read and write Spark AES ciphertext. GCM is the default. CBC and ECB use PKCS padding. |
 | `size(collection)` | Counts array elements or map entries, including NULL values, and returns INT. |
+| `cosine_similarity(a, b)` | Returns the cosine similarity of two equal-length, one-dimensional numeric arrays as DOUBLE. A zero norm or NULL element returns NULL. |
 | `hour(timestamp)` | Upstream Spark INT hour extraction; timestamp timezone metadata is honored. |
+| `year(value)`, `month(value)` | Extract an INT calendar year or month. Timestamp instants use the session time zone. For text, Spark date conversion uses the date written in the input, including abbreviated dates such as `2024-02`. |
+| `unix_timestamp([value[, pattern]])`, `to_unix_timestamp(value[, pattern])` | Convert to Unix seconds. Text must match the supplied Spark datetime pattern or the default `yyyy-MM-dd HH:mm:ss`. An unparsable value returns NULL. Dates use the start of day in the session time zone. |
+| `timestampdiff(unit, start, end)` | Return elapsed whole units as BIGINT. Use a unit keyword such as `SECOND`, `DAY`, or `MONTH`. Both operands use the local calendar in the session time zone. Dates use the start of day. Timestamp strings can carry an offset or a named zone. Nonexistent local times advance by the length of the daylight-saving gap. |
+| `from_timestamp(value, pattern)`, `from_unixtime(seconds, pattern)` | Format a timestamp or Unix seconds in the session time zone. Patterns support common datetime fields such as `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss` and `SSS`, offsets such as `XXX`, and optional sections such as `[.SSS]`. `from_unixtime(seconds)` and `from_unixtime(seconds, zone)` return native DataFusion timestamps when the second argument is omitted or a constant time zone. |
 
 Except for `typeof` and `size`, NULL inputs produce NULL. SIZE returns -1 for
 NULL collections. Empty collections have size zero.
-These functions are registered locally and do not require REST function metadata.
+These functions are implemented locally. For `cosine_similarity`, SQLContext
+resolves a registered or REST catalog function of the same name first.
 Split patterns follow the same Rust regex restrictions as the other regex
 compatibility functions. SQLContext's `date` alias follows native DataFusion
 behavior when session configuration changes.
+
+AES accepts binary values or UTF-8 text for the input, key, IV, and AAD. Keys
+must contain 16, 24, or 32 bytes. GCM uses a 12-byte IV and CBC uses a 16-byte
+IV. In either mode, omit the IV or pass an empty value to generate one
+automatically. Use a unique IV for each encryption with a given GCM key.
+ECB requires the IV to be omitted or empty. Nonempty AAD is supported only
+in GCM and must match during encryption and decryption.
+Pass the full ciphertext to `aes_decrypt`, including the IV and authentication
+tag when present. Both functions return binary values with 64-bit Arrow offsets
+(`LargeBinary`).
 
 ### Column Projection
 
@@ -2802,6 +2910,11 @@ An explicit AS list must have the matching number of column names. A NULL array
 element remains an element with its position. Outer expansion of an empty or
 NULL collection emits one row with NULL positions and values; ordinary
 expansion emits no rows. Empty parent inputs emit no rows in either mode.
+
+A SELECT projection can also contain one top-level `explode(array)`. It
+expands the array to rows under the supplied alias or the default `col` name.
+To use window functions or another projection generator, expand the array in
+a subquery first or use `LATERAL VIEW`.
 
 Multiple lateral views can reference columns produced by earlier views.
 Qualified/quoted aliases, joins, filters, subqueries and set operations retain
@@ -2941,19 +3054,20 @@ register_vector_search(&ctx, catalog.clone(), "default");
 ### Usage
 
 ```sql
-SELECT * FROM vector_search('table_name', 'column_name', 'query_vector_json', limit)
+SELECT * FROM vector_search('table_name', 'column_name', query_vector, limit)
 ```
 
 | Argument | Type | Description |
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The vector column to search |
-| `query_vector_json` | STRING | JSON vector, or a matrix of floats for an embedding-list column |
+| `query_vector` | ARRAY or STRING | Constant numeric array or JSON vector. An embedding-list column can also take a rectangular numeric matrix for MaxSim. |
 | `limit` | INT | Maximum number of results (top-k) |
 
-Example:
+The same query can pass its vector as a SQL array or JSON string.
 
 ```sql
+SELECT * FROM vector_search('paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0.0], 10);
 SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 10);
 ```
 
@@ -2975,21 +3089,28 @@ CALL sys.create_global_index(
 );
 ```
 
-Each maximal contiguous row-ID range in a partition has a routing model and one
-local index per populated centroid. The build replaces the previous indexes of the
-same type on the column in the selected partitions. Refresh routed indexes
+Each contiguous row-ID range in a partition has a routing model and one local
+index per populated centroid in each batch. Centroids without a shard entry in the
+manifest count toward the probe width and produce no candidates.
+The build replaces the previous indexes of the same type on the column in the
+selected partitions. Refresh routed indexes
 explicitly with the build procedure. A Rust build plan also exposes
 `replacement_messages()` to publish with the completed shards in the same
 snapshot-guarded commit.
+
+Centroid descriptors use the 30-byte format shared with Java. Rust can read
+the earlier 14-byte format and upgrades retained descriptors when extending
+such a range. Rebuild older ranges before reading them with current Java.
+Under `IGNORE`, an explicit range build checks each batch against its source
+snapshot and replaces the entire centroid range if any batch is stale. Spans
+without vector shards use the router's source snapshot.
 
 For unfiltered L2 searches over centroid-sharded `ivf-flat` or `ivf-pq`,
 automatic probing can choose both widths together. With 64 outer centers,
 an automatic outer width of eight, and Top-K from 10 through 100, the joint
 policy starts with four shards and 16 local lists per shard. Each of those
-four shards must have 64 lists and at least 16 times Top-K vectors. Older
-descriptors use the native shard header to resolve the layout during the
-same index open. Explicit outer or inner widths and filter expansion
-settings use independent probe sizing.
+four shards must have 64 lists and at least 16 times Top-K vectors. Explicit
+outer or inner widths and filter expansion settings use independent probe sizing.
 
 Set `centroid.nprobe` to choose the outer probe width. `ivf.nprobe` controls a
 selected shard's local IVF search, and `diskann.l_search` controls its DiskANN
@@ -2998,10 +3119,10 @@ Automatic inner-product routing searches all centroids. The layout is stored
 in the index manifest and is available when searching Java-built indexes.
 The current native DiskANN reader supports up to 1,024 dimensions.
 
-### Bitmap Filters in Centroid Shards
+### Bitmap Filters for Centroid Indexes
 
-Supply a JSON object named `extra_fields` when building a centroid index to
-index scalar columns alongside each populated vector shard:
+Supply a JSON object named `extra_fields` when building a centroid index.
+Each batch with indexed vectors gets one Bitmap file per scalar column.
 
 ```sql
 CALL sys.create_global_index(
@@ -3171,7 +3292,8 @@ distances or Top-K order across the two runtimes.
 
 ### Lateral Joins
 
-Use `CROSS JOIN LATERAL` when query vectors come from another relation. In this mode, the third `vector_search` argument is a column reference from the left side of the join instead of a JSON literal:
+Use `CROSS JOIN LATERAL` when query vectors come from another relation. The
+third `vector_search` argument can reference the vector column on the left.
 
 ```sql
 SELECT q.id AS query_id, r.id AS result_id
@@ -3492,13 +3614,11 @@ SELECT * FROM paimon.default.my_table VERSION AS OF 'my_tag';
 Resolution order: first resolves a tag with that name, then tries
 `watermark-<value>` or a numeric snapshot ID.
 
-For tables managed by a REST catalog, tags named by `VERSION AS OF` or
-`scan.tag-name` are resolved through the catalog; tag files in table storage are
-ignored. Legacy tags named `.` or `..` cannot be resolved through the REST API.
-If the tag endpoint returns HTTP 501, `scan.version` (including `VERSION AS OF`)
-can still resolve a numeric snapshot ID or `watermark-<value>` from stored
-snapshots. `scan.tag-name` always requires the tag endpoint, including for
-numeric tag names. Other catalog errors fail the query.
+`VERSION AS OF` and `scan.tag-name` read tag files from the table's storage,
+including for tables managed by a REST catalog. The path is
+`tag/tag-<name>` on the main branch and
+`branch/branch-<branch>/tag/tag-<name>` on other branches. A tag file can
+retain a snapshot after its file in `snapshot/` has expired.
 
 ### By Timestamp
 
@@ -3770,16 +3890,11 @@ Columns:
 | `create_time` | TIMESTAMP | Tag creation time; `NULL` for tags written without one |
 | `time_retained` | STRING | Tag retention as an ISO-8601 duration (for example `PT72H`); `NULL` for tags written without one |
 
-For tables managed by a REST catalog, the tags are listed from the catalog
-rather than from tag files in table storage. Legacy tags named `.` or `..`, which
-cannot be addressed safely by the REST API, are omitted with a warning so they
-cannot prevent other tags from being queried. Their storage files are ignored,
-and direct time travel by these legacy names is rejected.
+The table's tag files supply names, snapshots, and retention metadata. This also
+supports legacy tags named `.` or `..` when their tag files are present.
 
-`create_time` is a local `TIMESTAMP` without a timezone. REST catalog creation
-times are converted from epoch milliseconds to the client's local time, matching
-the local date-time fields in filesystem tag metadata. Its raw Arrow integer is
-not an epoch timestamp.
+`create_time` is a timezone-less `TIMESTAMP` populated from the local date-time
+in the tag file.
 
 ### $branches
 
@@ -3957,14 +4072,10 @@ The output contains one row per scope:
 - `branch:main` — main branch snapshots + tag snapshots
 - `branch:<name>` — one row per other branch
 
-For tables managed by a REST catalog, branches and tags come from the catalog,
-including branches with no corresponding storage directory. Current snapshots
-and tag snapshots returned by the catalog are counted even when their snapshot
-files are absent, together with the snapshot history visible in table storage.
-REST metadata API failures, including HTTP 501, fail the query rather than return
-an incomplete count. Invalid or unaddressable branch names also fail the query.
-Legacy `.` or `..` tags fail this query because their catalog snapshots cannot
-be read safely; they are not replaced by storage files.
+For tables managed by a REST catalog, the query obtains branch names and current
+snapshots from the catalog. It reads snapshot history and tags from storage. A
+retained snapshot can still contribute after its file in `snapshot/` expires.
+Metadata errors fail the query to avoid an incomplete count.
 
 To estimate possible orphan file size for recognized data files:
 
@@ -4015,7 +4126,28 @@ Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET
 | `'merge-engine' = 'deduplicate'` | Deduplicate engine (default for PK tables), last write wins |
 | `'merge-engine' = 'first-row'` | Keeps the first written row |
 | `'merge-engine' = 'partial-update'` | Basic partial-update engine for PK tables |
+| `'merge-engine' = 'sparse-update'` | Replaces supplied fields, including explicit NULLs |
 | `'merge-engine' = 'aggregation'` | Basic aggregation engine for PK tables |
+
+Use `sparse-update` on a primary-key table when writes supply different sets
+of top-level columns. An omitted column keeps its stored value for an existing
+key. For a new key it gets its declared default, or NULL if it is nullable and
+has no default. An explicit NULL writes NULL to a nullable column.
+
+```sql
+CREATE TABLE paimon.default.profiles (
+    id INT, city STRING, score INT DEFAULT 0, PRIMARY KEY (id)
+) WITH ('bucket' = '1', 'merge-engine' = 'sparse-update');
+INSERT INTO paimon.default.profiles VALUES (1, 'London', 25);
+INSERT INTO paimon.default.profiles (id, city) VALUES (1, NULL), (2, 'Paris');
+```
+
+The result is `(1, NULL, 25)` and `(2, 'Paris', 0)`. Arrow writers select
+the input columns and their order with `TableWrite::with_write_type`.
+Supply the key and routing columns and any non-nullable column without a default.
+SQL `VALUES` can use `DEFAULT` for stored defaults that can be expressed as
+scalar SQL literals.
+Use `changelog-producer=lookup` or `full-compaction` for merged changes.
 
 For deletion-vector-enabled primary-key tables using the default `deduplicate`
 engine, batch scans hide uncompacted level-0 files by default. Set
@@ -4173,7 +4305,7 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `fields.<column>.global-index.vector.index-type` | required for declared vector columns | Vector algorithm, such as `diskann` or `ivf-flat`. Changes replace incompatible payloads atomically during maintenance. |
 | `fields.<column>.global-index.vector.distance-metric` | `inner_product` | Vector distance metric for builds and FULL/DETAIL raw fallback: `inner_product`, `cosine`, or `l2`. Changes replace incompatible payloads atomically during maintenance. |
 | `global-index.row-count-per-shard` | `100000` | Maximum row count per vector global-index shard. |
-| `sorted-index.records-per-range` | `100000` | Maximum row count per BTree, bitmap, multivalue, FM, or R-tree global-index shard; falls back to legacy `btree-index.records-per-range`. |
+| `sorted-index.records-per-file` | `25000000` | Maximum row count per BTree, bitmap, multivalue, FM, or R-tree global-index shard. The fallback keys are `sorted-index.records-per-range` and `btree-index.records-per-range`. |
 | `btree-index.block-size` | `64kb` | Target BTree data-block size. |
 | `btree-index.file-version` | `1` | BTree file version to write: `1` or `2`. V2 uses adaptive postings and requires V2-capable readers. |
 | `btree-index.bloom-filter.enabled` | `false` | Writes a Bloom filter used to avoid BTree data-block reads for missing equality and `IN` keys. |
@@ -4185,17 +4317,16 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `multivalue-index.dictionary-block-size` | `16kb` | Target multivalue dictionary-block size. |
 | `multivalue-index.compression` | `none` | Multivalue dictionary/index block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `multivalue-index.compression-level` | `1` | Multivalue compression level (used by codecs that support levels). |
-| `rtree-index.page-size` | `256` | Entries per packed page (2 to 4096). |
-| `rtree-index.partition-row-count` | `65536` | Source rows per physical R-tree file (1 to 1048576). |
-| `rtree-index.read-cache-size` | `8 MiB` | Shared page-cache budget. Zero disables caching. |
-| `rtree-index.read-batch-size` | `1 MiB` | Maximum bytes per coalesced read (4 KiB to 16 MiB, with at least one page per read). |
-| `rtree-index.read-file-concurrency` | `4` | Maximum concurrent file traversals sharing an index read context. |
+| `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per R-tree shard and file. |
+| `rtree-index.block-size` | `64 KiB` | Maximum size of a leaf or branch page. The minimum is 92 bytes. |
+| `rtree-index.cache-size` | `128 MiB` | Shared block cache budget. Zero disables the shared cache. |
+| `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 | `fm-index.partition-size` | `16mb` | Maximum encoded symbol count targeted by each FM partition. A single encoded value must be smaller than this limit. |
 | `fm-index.partition-row-count` | `100000` | Maximum row count per FM partition. |
 | `fm-index.sa-sample-rate` | `32` | Power-of-two suffix-array sampling rate used by FM locate operations. |
 | `fm-index.compression` | `lz4` | FM block compression: `none`, `zstd`, `lz4`, or `lzo`. |
 | `fm-index.compression-level` | `1` | FM compression level (used by codecs that support levels). |
-| `fm-index.read-cache-size` | `64mb` | Scan-scoped decoded FM block cache size. |
+| `fm-index.read-cache-size` | `64mb` | Cache budget for FM partition metadata and decoded blocks. Zero disables caching and suffix location. |
 | `fm-index.demand-page-size` | `512kb` | Target compressed-block read-ahead size for FM demand paging. |
 | `fm-index.locate-cost-ratio` | `0.001` | Maximum estimated locate work as a fraction of indexed text; denser matches fall back to the source scan. |
 | `btree-index.fallback-scan-max-size` | `256mb` | Maximum total size of BTree global-index files requiring fallback scans for range/between and suffix/contains/complex LIKE predicates; files proven to match completely by metadata need no scan and are excluded. `0` disables BTree fallback index scans. |
@@ -4206,14 +4337,14 @@ optimization may be disabled. Full-text builds reject deletion-vector tables.
 | `vector-index.search-mode` | `fast` | Coverage mode for vector search. |
 | `full-text-index.search-mode` | `fast` | Coverage mode for full-text search. |
 | `vector-index.post-filter.candidates-factor` | `10` | Multiplier of each query's original Top-K for one ANN query followed by exact scalar post-filtering. At least the required reranking/deletion allowance, capped by shard size and the backend limit. Positive integer no greater than `2147483647`. Short results are returned without retry. |
-| `global-index.thread-num` | `32` | Number of concurrent global-index search tasks; must be greater than 0 and must not exceed the runtime's task limit. This does not limit Vindex file range reads. |
+| `global-index.thread-num` | `32` | Maximum number of concurrent global-index search tasks. Also limits concurrent retained vector index checks across all buckets in one automatic primary-key compaction round, including header reads and storage metadata checks. Must be greater than 0 and must not exceed the runtime's task limit. |
 | `global-index.vindex.read-thread-num` | `64` | Maximum number of concurrent Vindex file range reads shared by one search operation; must be greater than 0 and must not exceed the runtime semaphore limit. |
 | `global-index.column-update-action` | `THROW_ERROR` | What a commit does when it updates an indexed column: `THROW_ERROR` rejects the commit, `DROP_PARTITION_INDEX` drops the affected partition index instead. |
 
 `global-index.vindex.read-thread-num` is independent of `global-index.thread-num`.
-When upgrading a table that sets `global-index.thread-num`, set the new option
-explicitly to the same value if Vindex range reads should keep the previous limit;
-otherwise they use the new default of `64`.
+When upgrading a table that sets `global-index.thread-num`, set
+`global-index.vindex.read-thread-num` to the same value to preserve the previous
+limit for Vindex range reads during search. The new option defaults to `64`.
 
 ### Variant Shredding Options
 

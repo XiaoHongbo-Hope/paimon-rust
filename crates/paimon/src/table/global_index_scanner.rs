@@ -422,8 +422,8 @@ impl GlobalIndexScanner {
                 _ => unreachable!("normalized queryable global index type"),
             };
             let parsed_meta = if kind == GlobalIndexFileKind::RTree {
-                let (meta, header) = super::rtree_manifest::file_metadata(&entry.index_file)?;
-                GlobalIndexEntryMeta::RTree(meta, header)
+                let (meta, footer) = super::rtree_manifest::file_metadata(&entry.index_file)?;
+                GlobalIndexEntryMeta::RTree(meta, footer)
             } else if kind == GlobalIndexFileKind::FM {
                 let (first_row_id, row_count) =
                     manifest_row_range(index_meta).map_err(|error| Error::DataInvalid {
@@ -519,7 +519,10 @@ impl GlobalIndexScanner {
             btree_data_block_cache_size,
             bitmap_fallback_scan_max_size,
             fm_read_options,
-            fm_read_context: Arc::new(FMReadContext::new(fm_read_options.cache_size)),
+            fm_read_context: Arc::new(FMReadContext::new(
+                fm_read_options.cache_size,
+                Arc::clone(&file_io.fm_index_cache),
+            )),
             rtree: Arc::new(crate::rtree::RTreeReadContext::default()),
             field_read_options: HashMap::new(),
             entries_by_field: entries_by_field.into_iter().collect(),
@@ -670,11 +673,14 @@ impl GlobalIndexScanner {
                             None => self.btree_caches.clone(),
                         },
                         fm_options: fm,
-                        fm_context: Arc::clone(
-                            fm_contexts
-                                .entry(fm.cache_size)
-                                .or_insert_with(|| Arc::new(FMReadContext::new(fm.cache_size))),
-                        ),
+                        fm_context: Arc::clone(fm_contexts.entry(fm.cache_size).or_insert_with(
+                            || {
+                                Arc::new(FMReadContext::new(
+                                    fm.cache_size,
+                                    Arc::clone(&self.file_io.fm_index_cache),
+                                ))
+                            },
+                        )),
                     });
                     resolved.insert(key, Arc::clone(&settings));
                     settings

@@ -73,6 +73,7 @@ const COMMIT_MAX_RETRIES_OPTION: &str = "commit.max-retries";
 const COMMIT_TIMEOUT_OPTION: &str = "commit.timeout";
 const COMMIT_MIN_RETRY_WAIT_OPTION: &str = "commit.min-retry-wait";
 const COMMIT_MAX_RETRY_WAIT_OPTION: &str = "commit.max-retry-wait";
+const SNAPSHOT_IGNORE_EMPTY_COMMIT_OPTION: &str = "snapshot.ignore-empty-commit";
 const FILE_COMPRESSION_OPTION: &str = "file.compression";
 const FILE_COMPRESSION_ZSTD_LEVEL_OPTION: &str = "file.compression.zstd-level";
 const FILE_FORMAT_OPTION: &str = "file.format";
@@ -114,6 +115,8 @@ const PARQUET_WRITE_PAGE_INDEX_ENABLED_OPTION: &str = "parquet.write-page-index.
 const PARQUET_ROW_GROUP_PARALLELISM_OPTION: &str = "read.parquet.row-group.parallelism";
 pub(crate) const PARQUET_ROW_GROUP_MAX_INFLIGHT_BYTES_OPTION: &str =
     "read.parquet.row-group.max-inflight-bytes";
+const BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION: &str = "read.blob.output.max-buffered-bytes";
+const BLOB_OUTPUT_BYTES_PER_CORE: i64 = 512 * 1024 * 1024;
 const MOSAIC_READ_PREFETCH_ROW_GROUPS_OPTION: &str = "mosaic.read.prefetch-row-groups";
 pub(crate) const MOSAIC_READ_PREFETCH_MAX_BYTES_OPTION: &str = "mosaic.read.prefetch-max-bytes";
 pub(crate) const TABLE_READ_SEQUENCE_NUMBER_ENABLED_OPTION: &str =
@@ -128,6 +131,7 @@ pub(crate) const CHANGELOG_PRODUCER_OPTION: &str = "changelog-producer";
 const ROWKIND_FIELD_OPTION: &str = "rowkind.field";
 const IGNORE_DELETE_OPTION: &str = "ignore-delete";
 const IGNORE_UPDATE_BEFORE_OPTION: &str = "ignore-update-before";
+const STREAMING_READ_APPEND_OVERWRITE_OPTION: &str = "streaming-read-append-overwrite";
 pub(super) const IGNORE_DELETE_FALLBACK_KEYS: &[&str] = &[
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
@@ -206,6 +210,8 @@ pub enum MergeEngine {
     Deduplicate,
     /// Merge same-key rows field-by-field, usually keeping non-null updates.
     PartialUpdate,
+    /// Update supplied fields, including explicit nulls.
+    SparseUpdate,
     /// Keep the first row for each key (ignore later updates).
     FirstRow,
     /// Apply per-field aggregate functions across rows sharing the same key.
@@ -390,7 +396,13 @@ pub(crate) enum TimeTravelSelector<'a> {
     },
 }
 
+fn default_blob_output_max_buffered_bytes(available_cores: usize) -> i64 {
+    (available_cores.clamp(1, 8) as i64) * BLOB_OUTPUT_BYTES_PER_CORE
+}
+
 impl<'a> CoreOptions<'a> {
+    pub(crate) const DEFAULT_BLOB_COPY_BUFFER_SIZE: usize = 256 * 1024;
+
     pub fn new(options: &'a HashMap<String, String>) -> Self {
         Self { options }
     }
@@ -532,6 +544,39 @@ impl<'a> CoreOptions<'a> {
                 ),
                 source: None,
             })
+    }
+
+    /// Bytes reserved for BLOB batches waiting at the parallel split executor.
+    /// The default is 512 MiB per available core, capped at 4 GiB;
+    /// an explicit option always overrides it.
+    pub fn blob_output_max_buffered_bytes(&self) -> crate::Result<u64> {
+        let value = match self.options.get(BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION) {
+            Some(raw) => parse_memory_size(raw).ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "Option '{BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION}' must be a valid memory size, got: {raw}"
+                ),
+                source: None,
+            })?,
+            None => default_blob_output_max_buffered_bytes(
+                std::thread::available_parallelism()
+                    .map(|value| value.get())
+                    .unwrap_or(1),
+            ),
+        };
+        u64::try_from(value)
+            .ok()
+            .filter(|value| *value > 0 && value.div_ceil(1024 * 1024) <= u32::MAX as u64)
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "Option '{BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION}' must be positive and fit in the read semaphore, got: {value}"
+                ),
+                source: None,
+            })
+    }
+
+    pub(crate) fn blob_output_budget_serializes_unknown(&self) -> bool {
+        self.options
+            .contains_key(BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION)
     }
 
     /// Reject scan options whose semantics the Rust core does not yet implement.
@@ -790,6 +835,7 @@ impl<'a> CoreOptions<'a> {
             Some(v) => match v.to_ascii_lowercase().as_str() {
                 "deduplicate" => Ok(MergeEngine::Deduplicate),
                 "partial-update" => Ok(MergeEngine::PartialUpdate),
+                "sparse-update" => Ok(MergeEngine::SparseUpdate),
                 "first-row" => Ok(MergeEngine::FirstRow),
                 "aggregation" => Ok(MergeEngine::Aggregation),
                 other => Err(crate::Error::Unsupported {
@@ -852,6 +898,14 @@ impl<'a> CoreOptions<'a> {
     pub fn ignore_update_before(&self) -> bool {
         self.options
             .get(IGNORE_UPDATE_BEFORE_OPTION)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether streaming reads of an append table emit the files that
+    /// `OVERWRITE` commits add. Disabled by default, as in Java.
+    pub fn streaming_read_append_overwrite(&self) -> bool {
+        self.options
+            .get(STREAMING_READ_APPEND_OVERWRITE_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
@@ -1164,11 +1218,11 @@ impl<'a> CoreOptions<'a> {
     /// `CoreOptions.GLOBAL_INDEX_THREAD_NUM` (key `global-index.thread-num`,
     /// default 32). Used as the per-operation fan-out limit for sorted BTree and
     /// bitmap shard reads, global-index vector search, and primary-key vector
-    /// search. Vindex file range reads use
-    /// [`Self::global_index_vindex_read_thread_num`] instead. A value of `1`
-    /// makes these search tasks sequential, but does not serialize Vindex range
-    /// reads. A non-positive value, or one above [`MAX_GLOBAL_INDEX_THREAD_NUM`],
-    /// is a misconfiguration and fails loud rather than being silently clamped.
+    /// search. Also limits retained vector index checks across all buckets in
+    /// one automatic primary-key compaction round, including header reads and
+    /// storage metadata checks. Vindex file range reads during search use
+    /// [`Self::global_index_vindex_read_thread_num`]. A non-positive value, or
+    /// one above [`MAX_GLOBAL_INDEX_THREAD_NUM`], is a misconfiguration.
     pub fn global_index_thread_num(&self) -> crate::Result<usize> {
         let value = self
             .parse_i64_option(GLOBAL_INDEX_THREAD_NUM_OPTION)?
@@ -1244,6 +1298,18 @@ impl<'a> CoreOptions<'a> {
             });
         }
         Ok(value)
+    }
+
+    pub(crate) fn rtree_index_records_per_file(&self) -> crate::Result<i64> {
+        let option = "rtree-index.records-per-file";
+        match self.parse_i64_option(option)? {
+            Some(value) if value > 0 => Ok(value),
+            Some(value) => Err(crate::Error::DataInvalid {
+                message: format!("Option '{option}' must be greater than 0, got: {value}"),
+                source: None,
+            }),
+            None => self.sorted_index_records_per_range(),
+        }
     }
 
     /// Write buffer budget, matching Java `CoreOptions.WRITE_BUFFER_SIZE`.
@@ -1563,6 +1629,12 @@ impl<'a> CoreOptions<'a> {
         (!keys.is_empty()).then_some(keys)
     }
 
+    pub(crate) fn snapshot_ignore_empty_commit(&self) -> bool {
+        self.options
+            .get(SNAPSHOT_IGNORE_EMPTY_COMMIT_OPTION)
+            .is_none_or(|value| !value.eq_ignore_ascii_case("false"))
+    }
+
     pub fn commit_max_retries(&self) -> u32 {
         self.options
             .get(COMMIT_MAX_RETRIES_OPTION)
@@ -1862,7 +1934,7 @@ impl<'a> CoreOptions<'a> {
         let raw = self.options.get("blob.copy-buffer-size");
         let bytes = raw
             .map(|value| parse_memory_size(value))
-            .unwrap_or(Some(4 * 1024))
+            .unwrap_or(Some(Self::DEFAULT_BLOB_COPY_BUFFER_SIZE as i64))
             .filter(|size| (1..=i64::from(i32::MAX)).contains(size))
             .ok_or_else(|| crate::Error::ConfigInvalid {
                 message: format!(
@@ -2380,7 +2452,7 @@ fn parse_memory_size(value: &str) -> Option<i64> {
 /// does. Returns `None` for an empty string, a missing or non-numeric number,
 /// an unrecognized unit, or a value that would overflow `u64`, matching the
 /// inputs on which Java throws.
-fn parse_duration_millis(value: &str) -> Option<u64> {
+pub(crate) fn parse_duration_millis(value: &str) -> Option<u64> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -2523,6 +2595,55 @@ mod tests {
             )]);
             assert!(CoreOptions::new(&options)
                 .parquet_row_group_max_inflight_bytes()
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn test_blob_output_buffer_budget_option() {
+        let options = HashMap::new();
+        assert_eq!(
+            CoreOptions::new(&options)
+                .blob_output_max_buffered_bytes()
+                .unwrap(),
+            default_blob_output_max_buffered_bytes(
+                std::thread::available_parallelism()
+                    .map(|value| value.get())
+                    .unwrap_or(1)
+            ) as u64
+        );
+        for (cores, mib) in [
+            (0, 512),
+            (1, 512),
+            (2, 1024),
+            (4, 2048),
+            (8, 4096),
+            (16, 4096),
+        ] {
+            assert_eq!(
+                default_blob_output_max_buffered_bytes(cores),
+                mib * 1024 * 1024
+            );
+        }
+        assert!(!CoreOptions::new(&options).blob_output_budget_serializes_unknown());
+        let options = HashMap::from([(
+            BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION.to_string(),
+            "32 mb".to_string(),
+        )]);
+        assert_eq!(
+            CoreOptions::new(&options)
+                .blob_output_max_buffered_bytes()
+                .unwrap(),
+            32 * 1024 * 1024
+        );
+        assert!(CoreOptions::new(&options).blob_output_budget_serializes_unknown());
+        for value in ["0", "-1", "invalid", "9223372036854775807 tb"] {
+            let options = HashMap::from([(
+                BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION.to_string(),
+                value.to_string(),
+            )]);
+            assert!(CoreOptions::new(&options)
+                .blob_output_max_buffered_bytes()
                 .is_err());
         }
     }

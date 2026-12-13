@@ -36,8 +36,8 @@ use super::stats_filter::{
 use super::{find_field_id_by_name, Table};
 use crate::io::FileIO;
 use crate::spec::{
-    avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CoreOptions, DataField,
-    DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
+    avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
+    DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
     ManifestEntry, ManifestFileMeta, ManifestSidecar, PartitionComputer, Predicate, Snapshot,
     ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME, SEQUENCE_NUMBER_FIELD_ID, SEQUENCE_NUMBER_FIELD_NAME,
     VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
@@ -215,6 +215,12 @@ fn validate_incremental_entries(entries: &[ManifestEntry]) -> crate::Result<()> 
     Ok(())
 }
 
+/// Whether streams read the files that OVERWRITE commits add, as Java
+/// `AppendOnlyFileStoreTable#supportStreamingReadOverwrite`.
+pub(super) fn streams_append_overwrite(schema: &crate::spec::TableSchema) -> bool {
+    schema.primary_keys().is_empty() && schema.core_options().streaming_read_append_overwrite()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum IncrementalSplitMode {
     Batch,
@@ -225,6 +231,10 @@ enum ManifestListSource<'a> {
     Snapshot(&'a Snapshot),
     IncrementalLists(Vec<String>),
     IncrementalList(&'a str),
+    /// The delta list of an OVERWRITE commit. As Java `SnapshotReader` in
+    /// DELTA mode, its DELETE entries are netted and the remaining ADD files
+    /// are read.
+    OverwriteList(&'a str),
 }
 
 /// Reads all manifest entries for a snapshot (base + delta manifest lists, then each manifest file).
@@ -261,12 +271,13 @@ async fn read_all_manifest_entries(
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
     let incremental = !matches!(&source, ManifestListSource::Snapshot(_));
+    let overwrite = matches!(&source, ManifestListSource::OverwriteList(_));
     let (mut manifest_files, delta) = match source {
         ManifestListSource::Snapshot(snapshot) => futures::try_join!(
             read_manifest_list(file_io, table_path, snapshot.base_manifest_list()),
             read_manifest_list(file_io, table_path, snapshot.delta_manifest_list()),
         )?,
-        ManifestListSource::IncrementalList(name) => (
+        ManifestListSource::IncrementalList(name) | ManifestListSource::OverwriteList(name) => (
             Vec::new(),
             read_manifest_list(file_io, table_path, name).await?,
         ),
@@ -418,8 +429,12 @@ async fn read_all_manifest_entries(
         )
         .await?;
     let mut all_entries = if incremental {
-        validate_incremental_entries(&all_entries)?;
-        let mut entries = all_entries;
+        let mut entries = if overwrite {
+            merge_manifest_entries(all_entries)
+        } else {
+            validate_incremental_entries(&all_entries)?;
+            all_entries
+        };
         if let Some(bucket) = selected_bucket {
             let before = entries.len();
             entries.retain(|entry| entry.bucket() == bucket);
@@ -1251,7 +1266,7 @@ impl<'a> TableScan<'a> {
         let plan = match mode {
             SnapshotScanMode::All => {
                 let fields = scan.projected_read_field_ids()?;
-                scan.plan_snapshot(snapshot, fields.as_ref(), &mut stats)
+                scan.plan_snapshot(&snapshot, fields.as_ref(), &mut stats)
                     .await
             }
             SnapshotScanMode::Delta => scan.plan_snapshot_delta(&snapshot, &mut stats).await,
@@ -1567,16 +1582,19 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
+        self.plan_all_with_snapshot().await.map(|(plan, _)| plan)
+    }
+
+    pub(super) async fn plan_all_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut source = self.clone();
         if let TableScanKind::Paimon(scan) = &mut source.0 {
             scan.projected_read_field_ids = None;
         }
-        source
-            .authorize_all_files()
-            .await?
-            .with_scan_all_files()
-            .plan()
-            .await
+        let source = source.authorize_all_files().await?.with_scan_all_files();
+        match &source.0 {
+            TableScanKind::Paimon(scan) => Box::pin(scan.plan_with_snapshot()).await,
+            TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
+        }
     }
 
     /// Mutation predicates can refer to canonical row-tracking metadata only
@@ -1988,10 +2006,14 @@ impl<'a> PaimonTableScan<'a> {
     /// for `scan.version`; the strict selectors mirror Java's typed
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     pub async fn plan(&self) -> crate::Result<Plan> {
+        self.plan_with_snapshot().await.map(|(plan, _)| plan)
+    }
+
+    async fn plan_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut stats = ScanStats::default();
-        let plan = self.plan_selection(&mut stats).await?;
+        let (plan, snapshot) = self.plan_selection_with_snapshot(&mut stats).await?;
         let plan = self.attach_index_scores(plan)?;
-        Ok(plan.with_scan_stats(stats))
+        Ok((plan.with_scan_stats(stats), snapshot))
     }
 
     fn attach_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -2003,12 +2025,15 @@ impl<'a> PaimonTableScan<'a> {
         }
     }
 
-    async fn plan_selection(&self, stats: &mut ScanStats) -> crate::Result<Plan> {
+    async fn plan_selection_with_snapshot(
+        &self,
+        stats: &mut ScanStats,
+    ) -> crate::Result<(Plan, Option<Snapshot>)> {
         let scan = self.authorized_scan().await?;
         stats.limit = scan.limit;
         if let Some(plan) = scan.supplied_split_plan() {
             stats.record_split_planning(plan.splits().len(), false);
-            return Ok(plan);
+            return Ok((plan, None));
         }
         if let Some((start, end)) = scan
             .table
@@ -2016,17 +2041,18 @@ impl<'a> PaimonTableScan<'a> {
             .core_options()
             .incremental_timestamp_window()?
         {
-            return scan.plan_timestamp_window(start, end, stats).await;
+            return Ok((scan.plan_timestamp_window(start, end, stats).await?, None));
         }
         let data_evolution_read_field_ids = scan.projected_read_field_ids()?;
-        let plan = match super::time_travel::resolve_snapshot(&scan.table).await? {
+        let snapshot = super::time_travel::resolve_snapshot(&scan.table).await?;
+        let plan = match &snapshot {
             Some(snapshot) => {
                 scan.plan_snapshot(snapshot, data_evolution_read_field_ids.as_ref(), stats)
                     .await?
             }
             None => Plan::new(Vec::new()),
         };
-        scan.finish_plan(plan).await
+        Ok((scan.finish_plan(plan).await?, snapshot))
     }
 
     /// Keep pruning off masked columns and apply limits after row filtering.
@@ -2338,6 +2364,7 @@ impl<'a> PaimonTableScan<'a> {
         let by_file_name = if has_primary_keys {
             !initial_state
                 && !includes_level_zero
+                && options.merge_engine()? != crate::spec::MergeEngine::SparseUpdate
                 && (options.deletion_vectors_enabled()
                     || options.merge_engine()? == crate::spec::MergeEngine::FirstRow)
         } else {
@@ -2744,6 +2771,7 @@ impl<'a> PaimonTableScan<'a> {
                 .is_some_and(|options| !options.skip_level0)
             || match options.merge_engine() {
                 Ok(crate::spec::MergeEngine::FirstRow) => !self.skip_level_zero(),
+                Ok(crate::spec::MergeEngine::SparseUpdate) => true,
                 _ => {
                     !options.deletion_vectors_enabled() || options.deletion_vectors_merge_on_read()
                 }
@@ -2774,7 +2802,9 @@ impl<'a> PaimonTableScan<'a> {
         retain_primary_key_conjuncts(predicates, self.table.schema().fields(), &key_fields)
     }
 
-    /// Plan data splits from a snapshot's delta manifest list (APPEND deltas).
+    /// Plan data splits from a snapshot's delta manifest list: the files of
+    /// an APPEND delta, or, on an append table that streams overwrites, the
+    /// files an OVERWRITE adds.
     ///
     /// Reuses the same split-building path as a full snapshot plan, but only
     /// reads the delta manifest list and keeps ADD entries.
@@ -2787,9 +2817,17 @@ impl<'a> PaimonTableScan<'a> {
         let data_evolution_read_field_ids = self.projected_read_field_ids()?;
         let mut scan = self.clone();
         scan.incremental_split_mode = Some(IncrementalSplitMode::Streaming);
-        scan.plan_snapshot_manifest_list(
+        let list = snapshot.delta_manifest_list();
+        let source = if snapshot.commit_kind() == &CommitKind::OVERWRITE
+            && streams_append_overwrite(self.table.schema())
+        {
+            ManifestListSource::OverwriteList(list)
+        } else {
+            ManifestListSource::IncrementalList(list)
+        };
+        scan.plan_snapshot_from_lists(
             snapshot,
-            snapshot.delta_manifest_list(),
+            source,
             data_evolution_read_field_ids.as_ref(),
             scan_stats,
         )
@@ -2973,13 +3011,13 @@ impl<'a> PaimonTableScan<'a> {
 
     async fn plan_snapshot(
         &self,
-        snapshot: Snapshot,
+        snapshot: &Snapshot,
         data_evolution_read_field_ids: Option<&HashSet<i32>>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         self.plan_snapshot_from_lists(
-            &snapshot,
-            ManifestListSource::Snapshot(&snapshot),
+            snapshot,
+            ManifestListSource::Snapshot(snapshot),
             data_evolution_read_field_ids,
             scan_stats,
         )
@@ -3340,6 +3378,10 @@ impl<'a> PaimonTableScan<'a> {
                     result
                 }
             } else if pk_comparator.is_some()
+                && !matches!(
+                    core_options.merge_engine(),
+                    Ok(crate::spec::MergeEngine::SparseUpdate)
+                )
                 && (deletion_vectors_enabled
                     || matches!(
                         core_options.merge_engine(),
@@ -5602,6 +5644,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orc_padded_char_bounds_keep_matching_split() {
+        let schema = PaimonSchema::builder()
+            .column("v", DataType::Char(crate::spec::CharType::new(4).unwrap()))
+            .column("id", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("db", "t"),
+            "memory:/orc_stats".into(),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        let pb = PredicateBuilder::new(table.schema().fields());
+        let pred = Predicate::and(vec![
+            pb.equal("v", Datum::String("AB".into())).unwrap(),
+            pb.greater_than("id", Datum::Int(10)).unwrap(),
+        ]);
+        setup_scan_stats_dirs(&table).await;
+        let files = [("part.orc", 12), ("small.orc", 3), ("part.parquet", 12)]
+            .into_iter()
+            .map(|(file_name, id)| {
+                let mut file = make_evo_file(file_name, 10, 2, 1, None);
+                let mut min = BinaryRowBuilder::new(2);
+                let mut max = BinaryRowBuilder::new(2);
+                min.write_string(0, "AB  ");
+                max.write_string(0, "CD  ");
+                min.write_int(1, id);
+                max.write_int(1, id);
+                file.value_stats = BinaryTableStats::new(
+                    min.build_serialized(),
+                    max.build_serialized(),
+                    vec![Some(0), Some(0)],
+                );
+                file
+            })
+            .collect();
+        TableCommit::new(table.clone(), "orc-stats".into())
+            .commit(vec![CommitMessage::new(
+                BinaryRowBuilder::new(0).build_serialized(),
+                0,
+                files,
+            )])
+            .await
+            .unwrap();
+        let mut builder = table.new_read_builder();
+        builder.with_filter(pred);
+        let plan = builder.new_scan().plan().await.unwrap();
+        let kept: Vec<_> = plan
+            .splits()
+            .iter()
+            .flat_map(|split| split.data_files())
+            .map(|file| file.file_name.as_str())
+            .collect();
+        assert_eq!(kept, ["part.orc"]);
+        assert_eq!(plan.stats().manifest_entries_pruned_by_data_stats, 2);
+    }
+
+    #[tokio::test]
+    async fn char_pruning_uses_the_physical_field_and_its_provider() {
+        use crate::table::stats_filter::data_evolution_group_matches_predicates_for_table;
+
+        let old_schema = TableSchema::new(
+            0,
+            &PaimonSchema::builder()
+                .column(
+                    "old_code",
+                    DataType::Char(crate::spec::CharType::new(4).unwrap()),
+                )
+                .column("id", DataType::Int(IntType::new()))
+                .build()
+                .unwrap(),
+        );
+        let current_schema = old_schema
+            .apply_changes(vec![
+                SchemaChange::rename_column("old_code".into(), "code".into()),
+                SchemaChange::update_column_position(ColumnMove::move_first("id".into())),
+            ])
+            .unwrap();
+        let table = data_evolution_test_table("memory:/mixed_char_stats", current_schema);
+        write_schema_file(&table, &old_schema).await;
+
+        let mut code = make_evo_file_with_cols("code.parquet", 2, 1, 0, &["old_code"]);
+        let mut bound = BinaryRowBuilder::new(1);
+        bound.write_string(0, "AB  ");
+        let bound = bound.build_serialized();
+        code.value_stats = BinaryTableStats::new(bound.clone(), bound, vec![Some(0)]);
+        let mut id = make_evo_file_with_cols("id.orc", 2, 2, 0, &["id"]);
+        let bound = int_stats_row(Some(5));
+        id.value_stats = BinaryTableStats::new(bound.clone(), bound, vec![Some(0)]);
+        let pb = PredicateBuilder::new(table.schema().fields());
+        let eq = pb.equal("code", Datum::String("AB".into())).unwrap();
+        let none = pb.greater_than("id", Datum::Int(10)).unwrap();
+        let all = pb.greater_than("id", Datum::Int(0)).unwrap();
+        let mut cache = HashMap::new();
+        for (path, is_orc) in [("memory:/code.ORC", true), ("memory:/code.parquet", false)] {
+            code.external_path = Some(path.into());
+            assert_eq!(
+                data_file_matches_predicates_for_table(
+                    &table,
+                    &code,
+                    std::slice::from_ref(&eq),
+                    &[],
+                    &mut cache
+                )
+                .await,
+                is_orc
+            );
+            let group = [id.clone(), code.clone()];
+            for (predicate, expected) in [
+                (eq.clone(), is_orc),
+                (Predicate::and(vec![eq.clone(), none.clone()]), false),
+                // With unsafe bounds inside OR/NOT the whole subtree stays for row filtering.
+                (
+                    Predicate::or(vec![
+                        Predicate::and(vec![eq.clone(), none.clone()]),
+                        none.clone(),
+                    ]),
+                    is_orc,
+                ),
+                (
+                    Predicate::Not(Box::new(Predicate::or(vec![eq.clone(), all.clone()]))),
+                    is_orc,
+                ),
+                (pb.is_null("code").unwrap(), false),
+            ] {
+                assert_eq!(
+                    data_evolution_group_matches_predicates_for_table(
+                        &table,
+                        &group,
+                        std::slice::from_ref(&predicate),
+                        &mut cache
+                    )
+                    .await,
+                    expected,
+                    "{path}: {predicate:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_data_evolution_stats_require_unique_full_range_provider() {
         let table = data_evolution_test_table(
             "memory:/de_stats_providers",
@@ -7712,7 +7896,7 @@ mod tests {
             let scan =
                 PaimonTableScan::new(&configured, None, vec![predicate.clone()], None, None, None);
             let plan = scan
-                .plan_snapshot(snapshot.clone(), None, &mut ScanStats::default())
+                .plan_snapshot(&snapshot, None, &mut ScanStats::default())
                 .await;
             if uses_index {
                 assert!(plan

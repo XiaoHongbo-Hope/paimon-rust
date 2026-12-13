@@ -15,93 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Directory for concatenated Bitmap sections in a centroid shard.
+//! Scalar predicates over the Bitmap files of a centroid row-ID range.
 
 use super::bitmap_global_index_reader::BitmapGlobalIndexReader;
-use super::centroid_index::{self, Descriptor, Generation};
+use super::centroid_index::{self, Batch, Generation};
 use crate::btree::key_serde::normalize_key_literal;
-use crate::io::FileRead;
 use crate::spec::{
-    validate_datum_matches_type, DataField, DataType, Datum, IndexFileMeta, Predicate,
+    validate_datum_matches_type, DataField, DataType, Datum, IndexManifestEntry, Predicate,
     PredicateOperator, TableSchema,
 };
 use crate::table::{index_file_path::IndexFileLocation, Table};
 use crate::{Error, Result};
-use bytes::Bytes;
 use futures::future::BoxFuture;
 use roaring::RoaringTreemap;
-use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::Arc;
-
-const BITMAP: u8 = 1;
-const SECTION_HEADER: usize = 13;
-
-pub(super) fn add_section(directory: &mut Vec<u8>, length: usize, metadata: &[u8]) -> Result<()> {
-    let metadata_len = i32::try_from(metadata.len())
-        .map_err(|_| centroid_index::invalid("Centroid bitmap metadata is too large"))?;
-    directory.push(BITMAP);
-    directory.extend((length as u64).to_be_bytes());
-    directory.extend(metadata_len.to_be_bytes());
-    directory.extend(metadata);
-    Ok(())
-}
-
-pub(super) fn schema_id(payload: &[u8]) -> Result<i64> {
-    let bytes = payload
-        .get(..8)
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| centroid_index::invalid("Truncated centroid bitmap schema ID"))?;
-    let id = i64::from_be_bytes(bytes);
-    if id < 0 {
-        return Err(centroid_index::invalid("Invalid centroid bitmap schema ID"));
-    }
-    Ok(id)
-}
-
-fn directory(file: &IndexFileMeta) -> Result<HashMap<i32, Range<u64>>> {
-    let invalid = || {
-        centroid_index::invalid(format!(
-            "Invalid centroid bitmap directory for '{}'",
-            file.file_name
-        ))
-    };
-    let descriptor = Descriptor::parse(file)?.ok_or_else(invalid)?;
-    let payload = descriptor.payload.ok_or_else(invalid)?;
-    let mut input = payload.get(8..).ok_or_else(invalid)?;
-    let field_ids = file
-        .global_index_meta
-        .as_ref()
-        .and_then(|meta| meta.extra_field_ids.as_ref())
-        .filter(|fields| !fields.is_empty() && fields.len() <= input.len() / SECTION_HEADER)
-        .ok_or_else(invalid)?;
-    let size = u64::try_from(file.file_size).map_err(|_| invalid())?;
-    let mut offset = 0u64;
-    let mut sections = HashMap::new();
-    for &field in field_ids {
-        let header = input.get(..SECTION_HEADER).ok_or_else(invalid)?;
-        if header[0] != BITMAP {
-            return Err(invalid());
-        }
-        let length = u64::from_be_bytes(header[1..9].try_into().unwrap());
-        let meta_len = usize::try_from(i32::from_be_bytes(header[9..13].try_into().unwrap()))
-            .map_err(|_| invalid())?;
-        let end = offset
-            .checked_add(length)
-            .filter(|&end| end > offset && end <= size)
-            .ok_or_else(invalid)?;
-        let next = SECTION_HEADER.checked_add(meta_len).ok_or_else(invalid)?;
-        input = input.get(next..).ok_or_else(invalid)?;
-        if sections.insert(field, offset..end).is_some() {
-            return Err(invalid());
-        }
-        offset = end;
-    }
-    if !input.is_empty() || offset != size {
-        return Err(invalid());
-    }
-    Ok(sections)
-}
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum BitmapPredicate {
@@ -219,9 +147,6 @@ impl BitmapPredicate {
         predicate: &Predicate,
         catalog_schema: &mut Option<TableSchema>,
     ) -> Result<Option<Self>> {
-        let Some(schema_id) = group.bitmap_schema_id else {
-            return Ok(None);
-        };
         let allowed = group
             .router
             .index_file
@@ -234,12 +159,22 @@ impl BitmapPredicate {
         let Some(bound) = Self::bind(predicate, table.schema().fields(), allowed) else {
             return Ok(None);
         };
-        if schema_id != table.schema().id()
-            && !bound
-                .matches_build_schema(table, schema_id, catalog_schema)
-                .await?
-        {
+        let schemas: HashSet<_> = group
+            .batches
+            .values()
+            .filter_map(|batch| batch.bitmap_schema_id)
+            .collect();
+        if schemas.is_empty() {
             return Ok(None);
+        }
+        for schema_id in schemas {
+            if schema_id != table.schema().id()
+                && !bound
+                    .matches_build_schema(table, schema_id, catalog_schema)
+                    .await?
+            {
+                return Ok(None);
+            }
         }
         Ok(Some(bound))
     }
@@ -247,34 +182,38 @@ impl BitmapPredicate {
     pub(super) async fn matching(
         &self,
         table: &Table,
-        file: &IndexFileMeta,
+        batch: &Batch<'_>,
+        batch_size: u64,
     ) -> Result<RoaringTreemap> {
-        let sections = directory(file)?;
-        let path = IndexFileLocation::Global {
-            table_path: table.location().trim_end_matches('/'),
-        }
-        .resolve(&file.file_name, file.external_path.as_deref());
-        let input: Arc<dyn FileRead> = Arc::new(table.file_io().new_input(&path)?.reader().await?);
         let rows = self
-            .evaluate(&input, &sections, &mut HashMap::new())
+            .evaluate(table, &batch.bitmaps, &mut HashMap::new())
             .await?;
-        let meta = file.global_index_meta.as_ref().unwrap();
-        if rows
-            .max()
-            .is_some_and(|id| id > (meta.row_range_end - meta.row_range_start) as u64)
-            || rows.len() > file.row_count as u64
-        {
+        let count = rows.len();
+        if count > batch.vector_count {
             return Err(centroid_index::invalid(
                 "Centroid bitmap contains invalid row IDs",
             ));
+        }
+        if count != 0 {
+            // Check the compressed cardinality inside populated shards without
+            // expanding positions in centroids that the query may never probe.
+            let covered = batch
+                .shards
+                .keys()
+                .filter_map(|&centroid| position_range(batch_size, centroid))
+                .map(|range| rows.range_cardinality(range))
+                .sum::<u64>();
+            if covered != count {
+                return Err(centroid_index::invalid("Invalid centroid Bitmap position"));
+            }
         }
         Ok(rows)
     }
 
     fn evaluate<'a>(
         &'a self,
-        input: &'a Arc<dyn FileRead>,
-        sections: &'a HashMap<i32, Range<u64>>,
+        table: &'a Table,
+        files: &'a BTreeMap<i32, &IndexManifestEntry>,
         readers: &'a mut HashMap<i32, BitmapGlobalIndexReader>,
     ) -> BoxFuture<'a, Result<RoaringTreemap>> {
         Box::pin(async move {
@@ -283,18 +222,24 @@ impl BitmapPredicate {
                     let reader = match readers.entry(*field) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let section = sections.get(field).ok_or_else(|| {
-                                centroid_index::invalid("Missing centroid bitmap field")
-                            })?;
-                            let size = section.end - section.start;
-                            let reader = SectionRead {
-                                input: Arc::clone(input),
-                                section: section.clone(),
-                            };
+                            let file = &files
+                                .get(field)
+                                .ok_or_else(|| {
+                                    centroid_index::invalid("Missing centroid bitmap field")
+                                })?
+                                .index_file;
+                            let path = IndexFileLocation::Global {
+                                table_path: table.location().trim_end_matches('/'),
+                            }
+                            .resolve(&file.file_name, file.external_path.as_deref());
+                            let input = table.file_io().new_input(&path)?.reader().await?;
                             entry.insert(
-                                BitmapGlobalIndexReader::open(Box::new(reader), size)
-                                    .await
-                                    .map_err(bitmap_error)?,
+                                BitmapGlobalIndexReader::open(
+                                    Box::new(input),
+                                    file.file_size as u64,
+                                )
+                                .await
+                                .map_err(bitmap_error)?,
                             )
                         }
                     };
@@ -307,16 +252,16 @@ impl BitmapPredicate {
                     let (first, rest) = children.split_first().ok_or_else(|| {
                         centroid_index::invalid("Empty centroid bitmap predicate")
                     })?;
-                    let mut rows = first.evaluate(input, sections, readers).await?;
+                    let mut rows = first.evaluate(table, files, readers).await?;
                     let intersection = matches!(self, Self::And(_));
                     for child in rest {
                         if intersection {
                             if rows.is_empty() {
                                 break;
                             }
-                            rows &= child.evaluate(input, sections, readers).await?;
+                            rows &= child.evaluate(table, files, readers).await?;
                         } else {
-                            rows |= child.evaluate(input, sections, readers).await?;
+                            rows |= child.evaluate(table, files, readers).await?;
                         }
                     }
                     Ok(rows)
@@ -324,6 +269,56 @@ impl BitmapPredicate {
             }
         })
     }
+}
+
+fn position_range(range_size: u64, centroid: usize) -> Option<RangeInclusive<u64>> {
+    let start = (centroid as u64).checked_mul(range_size)?;
+    let maximum = i64::MAX as u64;
+    (start <= maximum).then(|| start..=start.saturating_add(range_size - 1).min(maximum))
+}
+
+pub(super) fn rows_for_centroid(
+    rows: &RoaringTreemap,
+    range_size: u64,
+    centroid: usize,
+) -> RoaringTreemap {
+    let Some(range) = position_range(range_size, centroid) else {
+        return RoaringTreemap::new();
+    };
+    relative_rows(rows, *range.start(), *range.end())
+}
+
+pub(super) fn relative_rows(rows: &RoaringTreemap, start: u64, end: u64) -> RoaringTreemap {
+    let (first_partition, last_partition) = ((start >> 32) as u32, (end >> 32) as u32);
+    let mut result = RoaringTreemap::new();
+    for (partition, bitmap) in rows
+        .bitmaps()
+        .skip_while(|(partition, _)| *partition < first_partition)
+        .take_while(|(partition, _)| *partition <= last_partition)
+    {
+        let from = if partition == first_partition {
+            start as u32
+        } else {
+            0
+        };
+        let to = if partition == last_partition {
+            end as u32
+        } else {
+            u32::MAX
+        };
+        let relative = |row| (u64::from(partition) << 32) + u64::from(row) - start;
+        let mut selected = bitmap.range(from..=to);
+        while let Some(range) = selected.next_range() {
+            let from = relative(*range.start());
+            let to = relative(*range.end());
+            if from == to {
+                result.insert(from);
+            } else {
+                result.insert_range(from..=to);
+            }
+        }
+    }
+    result
 }
 
 fn equality_literals(data_type: &DataType, literals: &[Datum]) -> Option<Vec<Datum>> {
@@ -346,25 +341,6 @@ fn equality_literals(data_type: &DataType, literals: &[Datum]) -> Option<Vec<Dat
     Some(normalized)
 }
 
-struct SectionRead {
-    input: Arc<dyn FileRead>,
-    section: Range<u64>,
-}
-
-#[async_trait::async_trait]
-impl FileRead for SectionRead {
-    async fn read(&self, range: Range<u64>) -> Result<Bytes> {
-        if range.start > range.end || range.end > self.section.end - self.section.start {
-            return Err(centroid_index::invalid(
-                "Read outside centroid bitmap section",
-            ));
-        }
-        self.input
-            .read(self.section.start + range.start..self.section.start + range.end)
-            .await
-    }
-}
-
 fn bitmap_error(error: std::io::Error) -> crate::Error {
     crate::Error::DataInvalid {
         message: format!("Cannot read centroid bitmap: {error}"),
@@ -378,6 +354,44 @@ mod tests {
     use crate::catalog::Identifier;
     use crate::spec::{IntType, Schema};
     use axum::{routing::get, Json, Router};
+
+    #[test]
+    fn centroid_bitmap_decodes_only_the_selected_64_bit_position_range() {
+        let boundary = 1u64 << 32;
+        let width = boundary + 10;
+        let rows = RoaringTreemap::from([width - 1, width, 2 * boundary, 2 * width - 1, 2 * width]);
+        assert_eq!(
+            rows_for_centroid(&rows, width, 1),
+            RoaringTreemap::from([0, boundary - 10, width - 1])
+        );
+
+        // The first 32-bit partition of centroid 2 is absent.
+        let sparse_rows = RoaringTreemap::from([3 * boundary + 2, 3 * width]);
+        assert_eq!(
+            rows_for_centroid(&sparse_rows, width, 2),
+            RoaringTreemap::from([boundary - 18])
+        );
+        assert!(rows_for_centroid(&sparse_rows, width, 1).is_empty());
+
+        let limit = i64::MAX as u64;
+        let limit_rows = RoaringTreemap::from([limit - 1, limit, limit + 1]);
+        assert_eq!(
+            rows_for_centroid(&limit_rows, limit, 1),
+            RoaringTreemap::from([0])
+        );
+        assert!(rows_for_centroid(&limit_rows, limit, 2).is_empty());
+
+        let mut dense = RoaringTreemap::new();
+        dense.insert_range(boundary - 100_000..boundary + 100_000);
+        dense.remove(boundary + 10);
+        let mut expected = RoaringTreemap::new();
+        expected.insert_range(0..100_001);
+        expected.remove(50_010);
+        assert_eq!(
+            relative_rows(&dense, boundary - 50_000, boundary + 50_000),
+            expected
+        );
+    }
 
     #[tokio::test]
     async fn centroid_bitmap_accepts_only_the_requested_catalog_schema() {

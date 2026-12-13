@@ -34,6 +34,7 @@
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'btree')`
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'bitmap')`
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'ivf-pq')`
+//! - `CALL sys.add_global_index_shards(table => '...', index_column => '...', index_type => 'ivf-pq')`
 //! - `CALL sys.drop_global_index(table => '...', index_column => '...', index_type => 'btree')` (also 'bitmap', 'multivalue', 'fm', or a vindex type such as 'diskann')
 //! - `CALL sys.compact(table => '...'[, partitions => '...'])`
 //!
@@ -78,6 +79,10 @@ use datafusion::sql::sqlparser::ast::{
     Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
     FunctionArguments, Ident, ObjectName, Value as SqlValue,
 };
+use datafusion::sql::sqlparser::{
+    dialect::GenericDialect,
+    tokenizer::{Token, Tokenizer},
+};
 use paimon::api::{
     ColumnMask, DataPolicy, ListPermissionsRequest, ListPoliciesRequest, PermissionAssignment,
     PermissionColumns, PermissionResource, PolicyType, ResourceType, RowFilter,
@@ -99,24 +104,35 @@ mod compat;
 /// omitted, matching Java's `CreateGlobalIndexProcedure`.
 const DEFAULT_GLOBAL_INDEX_TYPE: &str = "btree";
 
-/// Resolve a snapshot by id: try live snapshot file first, then fall back to tag metadata.
-async fn resolve_snapshot_by_id(
-    sm: &SnapshotManager,
-    tm: &TagManager,
-    snapshot_id: i64,
-) -> DFResult<Snapshot> {
-    if let Ok(snap) = sm.get_snapshot(snapshot_id).await {
-        return Ok(snap);
+/// Resolve a snapshot by ID from its file or a retained tag.
+async fn resolve_snapshot_by_id(table: &Table, snapshot_id: i64) -> DFResult<Snapshot> {
+    match table.snapshot_manager().get_snapshot(snapshot_id).await {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(paimon::Error::SnapshotNotExist { .. }) => (),
+        Err(error) => return Err(to_datafusion_error(error)),
     }
-    let tags = tm.list_all().await.map_err(to_datafusion_error)?;
-    for (_, snap) in &tags {
-        if snap.id() == snapshot_id {
-            return Ok(snap.clone());
-        }
+    table
+        .tag_manager()
+        .list_all()
+        .await
+        .map_err(to_datafusion_error)?
+        .into_iter()
+        .map(|(_, snapshot)| snapshot)
+        .find(|snapshot| snapshot.id() == snapshot_id)
+        .ok_or_else(|| to_datafusion_error(paimon::Error::SnapshotNotExist { snapshot_id }))
+}
+
+async fn resolve_tag_snapshot(table: &Table, snapshot_id: Option<i64>) -> DFResult<Snapshot> {
+    if let Some(id) = snapshot_id {
+        resolve_snapshot_by_id(table, id).await
+    } else {
+        table
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .map_err(to_datafusion_error)?
+            .ok_or_else(|| DataFusionError::Plan("No snapshots exist".to_string()))
     }
-    Err(DataFusionError::Plan(format!(
-        "Snapshot '{snapshot_id}' does not exist in live files or tag metadata"
-    )))
 }
 
 /// Find the earliest snapshot with commit time >= timestamp_millis,
@@ -256,6 +272,13 @@ fn declared_parameters(proc_name: &str) -> Option<&'static [&'static str]> {
             "partitions",
             "options",
             "extra_fields",
+        ],
+        "add_global_index_shards" => &[
+            "table",
+            "index_column",
+            "index_type",
+            "partitions",
+            "options",
         ],
         "drop_global_index" => &[
             "table",
@@ -430,7 +453,16 @@ async fn execute_procedure_with_context(
         "rename_branch" => proc_rename_branch(ctx, catalog, catalog_name, &args).await,
         "delete_branch" => proc_delete_branch(ctx, catalog, catalog_name, &args).await,
         "fast_forward" => proc_fast_forward(ctx, catalog, catalog_name, &args).await,
-        "create_global_index" => proc_create_global_index(ctx, catalog, catalog_name, &args).await,
+        "create_global_index" | "add_global_index_shards" => {
+            proc_build_global_index(
+                ctx,
+                catalog,
+                catalog_name,
+                &args,
+                proc_name == "add_global_index_shards",
+            )
+            .await
+        }
         "drop_global_index" => proc_drop_global_index(ctx, catalog, catalog_name, &args).await,
         "compact" => proc_compact(ctx, catalog, catalog_name, &args).await,
         "grant_permission" => proc_grant_permission(ctx, catalog, catalog_name, &args).await,
@@ -481,6 +513,7 @@ fn is_compatibility_procedure(name: &str) -> bool {
         name,
         "rollback"
             | "drop_partition"
+            | "add_global_index_shards"
             | "create_function"
             | "drop_function"
             | "vector_search"
@@ -708,9 +741,7 @@ async fn get_table(
 }
 
 fn managers(table: &Table) -> (SnapshotManager, TagManager) {
-    let sm = SnapshotManager::new(table.file_io().clone(), table.location().to_string());
-    let tm = TagManager::new(table.file_io().clone(), table.location().to_string());
-    (sm, tm)
+    (table.snapshot_manager(), table.tag_manager())
 }
 
 async fn proc_reset_consumer(
@@ -812,41 +843,13 @@ async fn proc_create_tag(
         .transpose()?;
     let time_retained = args.get("time_retained").map(String::as_str);
 
-    // The REST catalog owns tag metadata and resolves the snapshot itself,
-    // including the latest one when `snapshot_id` is omitted.
-    if let Some(rest_env) = table.rest_env() {
-        return match catalog
-            .create_tag_with_retention(
-                rest_env.identifier(),
-                tag_name,
-                snapshot_id,
-                time_retained,
-                false,
-            )
-            .await
-        {
-            Ok(()) => ok_result(ctx),
-            Err(paimon::Error::TagAlreadyExist { .. }) => Err(DataFusionError::Plan(format!(
-                "Tag '{tag_name}' already exists"
-            ))),
-            Err(error) => Err(to_datafusion_error(error)),
-        };
-    }
-
-    let (sm, tm) = managers(&table);
+    let tm = table.tag_manager();
     if tm.tag_exists(tag_name).await.map_err(to_datafusion_error)? {
         return Err(DataFusionError::Plan(format!(
             "Tag '{tag_name}' already exists"
         )));
     }
-    let snapshot = if let Some(id) = snapshot_id {
-        resolve_snapshot_by_id(&sm, &tm, id).await?
-    } else {
-        sm.get_latest_snapshot()
-            .await
-            .map_err(to_datafusion_error)?
-            .ok_or_else(|| DataFusionError::Plan("No snapshots exist".to_string()))?
-    };
+    let snapshot = resolve_tag_snapshot(&table, snapshot_id).await?;
     tm.create_with_retention(tag_name, &snapshot, time_retained)
         .await
         .map_err(to_datafusion_error)?;
@@ -877,45 +880,19 @@ async fn proc_replace_tag(
         .transpose()?;
     let time_retained = args.get("time_retained").map(String::as_str);
 
-    if table.rest_env().is_some() {
-        return Err(DataFusionError::NotImplemented(
-            "replace_tag is not supported for tables managed by a REST catalog".to_string(),
-        ));
-    }
     if table.schema().core_options().is_format_table() {
         return Err(DataFusionError::NotImplemented(
             "replace_tag requires a FileStoreTable; format-table is not supported".to_string(),
         ));
     }
 
-    let sm = table.snapshot_manager();
     let tm = table.tag_manager();
     if !tm.tag_exists(tag_name).await.map_err(to_datafusion_error)? {
         return Err(to_datafusion_error(paimon::Error::TagNotExist {
             tag_name: tag_name.to_string(),
         }));
     }
-    let snapshot = if let Some(id) = snapshot_id {
-        match sm.get_snapshot(id).await {
-            Ok(snapshot) => snapshot,
-            Err(paimon::Error::SnapshotNotExist { .. }) => tm
-                .list_all()
-                .await
-                .map_err(to_datafusion_error)?
-                .into_iter()
-                .map(|(_, snapshot)| snapshot)
-                .find(|snapshot| snapshot.id() == id)
-                .ok_or_else(|| {
-                    to_datafusion_error(paimon::Error::SnapshotNotExist { snapshot_id: id })
-                })?,
-            Err(error) => return Err(to_datafusion_error(error)),
-        }
-    } else {
-        sm.get_latest_snapshot()
-            .await
-            .map_err(to_datafusion_error)?
-            .ok_or_else(|| DataFusionError::Plan("No snapshots exist".to_string()))?
-    };
+    let snapshot = resolve_tag_snapshot(&table, snapshot_id).await?;
     tm.replace(tag_name, &snapshot, time_retained)
         .await
         .map_err(to_datafusion_error)?;
@@ -1109,24 +1086,12 @@ async fn proc_delete_tag(
 ) -> DFResult<DataFrame> {
     let table = get_table(catalog, catalog_name, args).await?;
     let tag_str = require_arg(args, "tag")?;
-    let tag_names: Vec<&str> = tag_str
+    let tm = table.tag_manager();
+    for tag_name in tag_str
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .collect();
-    if let Some(rest_env) = table.rest_env() {
-        for tag_name in tag_names {
-            // Skip missing tags, as the filesystem path does.
-            catalog
-                .delete_tag(rest_env.identifier(), tag_name, true)
-                .await
-                .map_err(to_datafusion_error)?;
-        }
-        return ok_result(ctx);
-    }
-
-    let (_, tm) = managers(&table);
-    for tag_name in tag_names {
+    {
         if tm.tag_exists(tag_name).await.map_err(to_datafusion_error)? {
             tm.delete(tag_name).await.map_err(to_datafusion_error)?;
         }
@@ -1144,15 +1109,7 @@ async fn proc_rename_tag(
     let tag_name = require_arg(args, "tag")?;
     let target_tag_name = require_arg(args, "target_tag")?;
 
-    // The REST catalog owns tag metadata and has no rename endpoint. Renaming
-    // storage files would leave the catalog listing the old name.
-    if table.rest_env().is_some() {
-        return Err(DataFusionError::NotImplemented(
-            "rename_tag is not supported for tables managed by a REST catalog".to_string(),
-        ));
-    }
-
-    let (_, tm) = managers(&table);
+    let tm = table.tag_manager();
     tm.rename(tag_name, target_tag_name)
         .await
         .map_err(to_datafusion_error)?;
@@ -1242,10 +1199,10 @@ async fn proc_rollback_to(
 }
 
 async fn resolve_rollback_target(table: &Table, target: &Instant) -> DFResult<Snapshot> {
-    let (sm, tm) = (table.snapshot_manager(), table.tag_manager());
     match target {
-        Instant::Snapshot { snapshot_id } => resolve_snapshot_by_id(&sm, &tm, *snapshot_id).await,
-        Instant::Tag { tag_name } => tm
+        Instant::Snapshot { snapshot_id } => resolve_snapshot_by_id(table, *snapshot_id).await,
+        Instant::Tag { tag_name } => table
+            .tag_manager()
             .get(tag_name)
             .await
             .map_err(to_datafusion_error)?
@@ -1260,13 +1217,7 @@ async fn rollback_table(
 ) -> DFResult<()> {
     if let Some(rest_env) = table.rest_env() {
         return rest_env
-            .api()
-            .rollback_to(
-                rest_env.identifier(),
-                target,
-                previous_snapshot,
-                Some(rest_env.uuid()),
-            )
+            .rollback_to(target, previous_snapshot)
             .await
             .map_err(to_datafusion_error);
     }
@@ -1384,18 +1335,22 @@ async fn proc_create_tag_from_watermark(
     ok_result(ctx)
 }
 
-async fn proc_create_global_index(
+async fn proc_build_global_index(
     ctx: &SessionContext,
     catalog: &Arc<dyn Catalog>,
     catalog_name: &str,
     args: &HashMap<String, String>,
+    append_shards: bool,
 ) -> DFResult<DataFrame> {
     let table = get_table(catalog, catalog_name, args).await?;
     let index_column = require_arg(args, "index_column")?;
-    let index_type_arg = args
-        .get("index_type")
-        .map(String::as_str)
-        .unwrap_or(DEFAULT_GLOBAL_INDEX_TYPE);
+    let index_type_arg = if append_shards {
+        require_arg(args, "index_type")?
+    } else {
+        args.get("index_type")
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_GLOBAL_INDEX_TYPE)
+    };
     let mut builder = table.new_global_index_build_builder();
     builder
         .with_index_column(index_column)
@@ -1409,13 +1364,26 @@ async fn proc_create_global_index(
         options.insert("extra_fields".into(), fields.clone());
     }
     builder.with_options(options);
-    if let Some(partitions) = args.get("partitions") {
+    if let Some(partitions) = args
+        .get("partitions")
+        .filter(|partitions| !append_shards || !partitions.trim().is_empty())
+    {
+        let syntax = if append_shards {
+            PartitionValueSyntax::AllowQuoted
+        } else {
+            PartitionValueSyntax::Trimmed
+        };
         builder
-            .with_partition_filter(parse_partitions(&table, partitions)?)
+            .with_partition_filter(parse_partitions(&table, partitions, syntax)?)
             .map_err(to_datafusion_error)?;
     }
-    builder.execute().await.map_err(to_datafusion_error)?;
-    ok_result(ctx)
+    if append_shards {
+        builder.append_shards().await.map_err(to_datafusion_error)?;
+        compat::boolean_success(ctx, true)
+    } else {
+        builder.execute().await.map_err(to_datafusion_error)?;
+        ok_result(ctx)
+    }
 }
 
 async fn proc_drop_global_index(
@@ -1446,7 +1414,11 @@ async fn proc_drop_global_index(
     builder.with_dry_run(dry_run);
     if let Some(partitions) = args.get("partitions") {
         builder
-            .with_partition_filter(parse_partitions(&table, partitions)?)
+            .with_partition_filter(parse_partitions(
+                &table,
+                partitions,
+                PartitionValueSyntax::Trimmed,
+            )?)
             .map_err(to_datafusion_error)?;
     }
     let dropped = builder.execute().await.map_err(to_datafusion_error)?;
@@ -1474,7 +1446,11 @@ async fn proc_compact(
     let mut builder = table.new_compact_builder().with_resources(resources);
     if let Some(partitions) = args.get("partitions") {
         builder = builder
-            .with_partition_filter(parse_partitions(&table, partitions)?)
+            .with_partition_filter(parse_partitions(
+                &table,
+                partitions,
+                PartitionValueSyntax::Trimmed,
+            )?)
             .map_err(to_datafusion_error)?;
     }
     let plan = builder
@@ -1535,9 +1511,13 @@ async fn proc_compact(
 }
 
 /// Semicolon-separated alternatives, each containing comma-separated key=value constraints.
-fn parse_partitions(table: &Table, partitions: &str) -> DFResult<Predicate> {
+fn parse_partitions(
+    table: &Table,
+    partitions: &str,
+    syntax: PartitionValueSyntax,
+) -> DFResult<Predicate> {
     let pb = PredicateBuilder::new(table.schema().fields());
-    let alternatives = parse_partition_specs(table, partitions.split(';'), false)?
+    let alternatives = parse_partition_specs(table, partitions.split(';'), syntax)?
         .into_iter()
         .map(|spec| {
             spec.into_iter()
@@ -1555,10 +1535,17 @@ fn parse_partitions(table: &Table, partitions: &str) -> DFResult<Predicate> {
 
 type PartitionSpec<'a> = Vec<(&'a str, Option<Datum>)>;
 
+#[derive(Clone, Copy)]
+enum PartitionValueSyntax {
+    Trimmed,
+    PreserveWhitespace,
+    AllowQuoted,
+}
+
 fn parse_partition_specs<'a>(
     table: &Table,
     partitions: impl IntoIterator<Item = &'a str>,
-    preserve_literal_whitespace: bool,
+    syntax: PartitionValueSyntax,
 ) -> DFResult<Vec<PartitionSpec<'a>>> {
     let partition_fields = table.schema().partition_fields();
     if partition_fields.is_empty() {
@@ -1585,7 +1572,7 @@ fn parse_partition_specs<'a>(
                 .ok_or_else(|| {
                     DataFusionError::Plan(format!("Column '{key}' is not a partition column"))
                 })?;
-            let value = if preserve_literal_whitespace
+            let value = if matches!(syntax, PartitionValueSyntax::PreserveWhitespace)
                 && matches!(
                     field.data_type(),
                     DataType::Char(_)
@@ -1607,6 +1594,11 @@ fn parse_partition_specs<'a>(
                     "Empty partitions value for column '{key}'"
                 )));
             }
+            let quoted = match syntax {
+                PartitionValueSyntax::AllowQuoted => parse_quoted_partition_value(value),
+                _ => None,
+            };
+            let value = quoted.as_deref().unwrap_or(value);
             let datum = if value == options.partition_default_name() {
                 None
             } else {
@@ -1628,6 +1620,21 @@ fn parse_partition_specs<'a>(
         alternatives.push(constraints);
     }
     Ok(alternatives)
+}
+
+fn parse_quoted_partition_value(value: &str) -> Option<String> {
+    if !value.starts_with(['\'', '"']) {
+        return None;
+    }
+    let mut tokens = Tokenizer::new(&GenericDialect {}, value).tokenize().ok()?;
+    if tokens.len() != 1 {
+        return None;
+    }
+    match tokens.pop()? {
+        Token::SingleQuotedString(value) => Some(value),
+        Token::Word(word) if word.quote_style == Some('"') => Some(word.value),
+        _ => None,
+    }
 }
 
 fn parse_partition_value(
@@ -2222,7 +2229,7 @@ fn ok_result(ctx: &SessionContext) -> DFResult<DataFrame> {
 mod tests {
     use super::*;
     use paimon::io::FileIOBuilder;
-    use paimon::spec::CommitKind;
+    use paimon::spec::{CommitKind, IntType, TableSchema};
 
     #[test]
     fn test_partition_values_are_typed_and_strict() {
@@ -2351,42 +2358,56 @@ mod tests {
             .build()
     }
 
-    async fn setup(table_path: &str) -> (paimon::io::FileIO, SnapshotManager, TagManager) {
+    fn test_table(file_io: paimon::io::FileIO, table_path: &str) -> Table {
+        let schema = paimon::spec::Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        Table::new(
+            file_io,
+            Identifier::new("default", "test"),
+            table_path.to_string(),
+            TableSchema::new(0, &schema),
+            None,
+        )
+    }
+
+    async fn setup(table_path: &str) -> (Table, SnapshotManager, TagManager) {
         let file_io = test_file_io();
         file_io
             .mkdirs(&format!("{table_path}/snapshot/"))
             .await
             .unwrap();
         file_io.mkdirs(&format!("{table_path}/tag/")).await.unwrap();
-        let sm = SnapshotManager::new(file_io.clone(), table_path.to_string());
-        let tm = TagManager::new(file_io.clone(), table_path.to_string());
-        (file_io, sm, tm)
+        let table = test_table(file_io, table_path);
+        let (sm, tm) = managers(&table);
+        (table, sm, tm)
     }
 
     #[tokio::test]
     async fn test_resolve_snapshot_by_id_live() {
-        let (_, sm, tm) = setup("memory:/test_resolve_live").await;
+        let (table, sm, _) = setup("memory:/test_resolve_live").await;
         let snap = test_snapshot(1, 1000);
         sm.commit_snapshot(&snap).await.unwrap();
 
-        let result = resolve_snapshot_by_id(&sm, &tm, 1).await.unwrap();
+        let result = resolve_snapshot_by_id(&table, 1).await.unwrap();
         assert_eq!(result.id(), 1);
     }
 
     #[tokio::test]
     async fn test_resolve_snapshot_by_id_tag_fallback() {
-        let (_, sm, tm) = setup("memory:/test_resolve_tag").await;
+        let (table, _, tm) = setup("memory:/test_resolve_tag").await;
         let snap = test_snapshot(1, 1000);
         tm.create("v1", &snap).await.unwrap();
 
-        let result = resolve_snapshot_by_id(&sm, &tm, 1).await.unwrap();
+        let result = resolve_snapshot_by_id(&table, 1).await.unwrap();
         assert_eq!(result.id(), 1);
     }
 
     #[tokio::test]
     async fn test_resolve_snapshot_by_id_not_found() {
-        let (_, sm, tm) = setup("memory:/test_resolve_none").await;
-        let result = resolve_snapshot_by_id(&sm, &tm, 99).await;
+        let (table, _, _) = setup("memory:/test_resolve_none").await;
+        let result = resolve_snapshot_by_id(&table, 99).await;
         assert!(result.is_err());
     }
 
@@ -2420,9 +2441,8 @@ mod tests {
             .with_provider(Arc::new(RejectSnapshotPublication(op)))
             .build()
             .unwrap();
-        let path = "memory:/rollback_failure";
-        let sm = SnapshotManager::new(file_io.clone(), path.into());
-        let tm = TagManager::new(file_io.clone(), path.into());
+        let table = test_table(file_io.clone(), "memory:/rollback_failure");
+        let (sm, tm) = managers(&table);
         // Snapshot 1 has expired, but a tag still retains it. Seed the newer
         // history through ordinary writes on a backend rejecting publication.
         for id in [2, 3] {
@@ -2440,7 +2460,7 @@ mod tests {
         sm.write_latest_hint(3).await.unwrap();
         tm.create("v1", &test_snapshot(1, 1000)).await.unwrap();
         tm.create("v3", &test_snapshot(3, 3000)).await.unwrap();
-        let target = resolve_snapshot_by_id(&sm, &tm, 1).await.unwrap();
+        let target = resolve_snapshot_by_id(&table, 1).await.unwrap();
 
         let error = rollback_to_snapshot(&sm, &tm, &target).await.unwrap_err();
         assert!(error

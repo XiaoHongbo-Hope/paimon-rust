@@ -61,6 +61,7 @@ fn eval_context<'a>(
         schema_fields: fields,
         next_row_id,
         filter: None,
+        row_range: None,
     }
 }
 
@@ -246,6 +247,7 @@ fn scheduled_vector_transport_restores_one_shared_raw_filter_per_bitmap() {
         .collect::<Vec<_>>();
     for search in &mut searches {
         search.set_shared_include_row_ids(Arc::clone(&shared));
+        search.expected_distance_metric = Some("l2".into());
         search.options = HashMap::from([
             (
                 "global-index.diskann.index-columns".into(),
@@ -264,6 +266,7 @@ fn scheduled_vector_transport_restores_one_shared_raw_filter_per_bitmap() {
     assert!(restored.iter().all(
         |search| search.options["global-index.diskann.index-columns"] == "embedding"
             && search.options["opaque.parameter"] == "unchanged"
+            && search.expected_distance_metric.as_deref() == Some("l2")
     ));
     let restored_shared = shared_batch_include_row_ids(&restored).unwrap();
     assert_eq!(restored_shared.as_ref(), shared.as_ref());
@@ -887,6 +890,51 @@ fn test_configured_raw_vector_metric_precedence_and_conflict_default() {
     );
 }
 
+#[test]
+fn coordinator_validates_persisted_metric_even_if_worker_ignored_expectation() {
+    let search = VectorSearch::new(vec![1.0], 1, "embedding".into())
+        .unwrap()
+        .with_expected_distance_metric("Inner-Product".into());
+    let metrics = VectorMetricCheck {
+        state: Default::default(),
+        requested: None,
+    };
+    for (metric, accepted) in [
+        (Some(RawVectorMetric::L2), false),
+        (None, false),
+        (Some(RawVectorMetric::InnerProduct), true),
+    ] {
+        let reply = VectorTaskScores::capture(vec![ScoredRowIds::new(vec![1], vec![0.5])], metric);
+        assert_eq!(
+            reply
+                .restore_index_scores("index", &metrics, std::slice::from_ref(&search))
+                .is_ok(),
+            accepted
+        );
+    }
+}
+
+#[tokio::test]
+async fn raw_search_rejects_mismatched_expected_metric() {
+    let table = de_vector_table().await;
+    let search = VectorSearch::new(vec![1.0, 0.0], 3, "embedding".into())
+        .unwrap()
+        .with_expected_distance_metric("cosine".into());
+    let result = read_raw_batch_vector_search_with_executor(
+        &table,
+        &[search],
+        &[RowRange::new(0, 3)],
+        RawVectorMetric::L2,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(crate::Error::DataInvalid { message, .. })
+        if message.contains("metric mismatch"))
+    );
+}
+
 #[tokio::test]
 async fn raw_search_without_files_uses_the_configured_indexer_default() {
     let file_io = FileIOBuilder::new("memory").build().unwrap();
@@ -1045,39 +1093,7 @@ async fn indexed_vector_metric_ignores_unrelated_column_options() {
 }
 
 #[tokio::test]
-async fn test_resolve_raw_vector_metric_uses_vindex_manifest_metadata() {
-    let file_io = FileIOBuilder::new("memory").build().unwrap();
-    let mut entry = make_vector_entry("missing.idx", IVF_FLAT_IDENTIFIER, FileKind::Add, 2);
-    let index_meta = serde_json::to_vec(&HashMap::from([(
-        "metric".to_string(),
-        "cosine".to_string(),
-    )]))
-    .unwrap();
-    entry
-        .index_file
-        .global_index_meta
-        .as_mut()
-        .unwrap()
-        .index_meta = Some(index_meta);
-
-    let metric = resolve_raw_vector_metric(
-        &file_io,
-        "memory:///test_table",
-        &HashMap::new(),
-        &HashMap::new(),
-        &[entry],
-        2,
-        "embedding",
-        None,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(metric, RawVectorMetric::Cosine);
-}
-
-#[tokio::test]
-async fn test_resolve_raw_vector_metric_falls_back_to_vindex_header() {
+async fn test_resolve_raw_vector_metric_uses_vindex_header_for_range_index() {
     let file_io = FileIOBuilder::new("memory").build().unwrap();
     let index = build_vindex_segment_bytes("inner_product");
     file_io
@@ -1087,7 +1103,7 @@ async fn test_resolve_raw_vector_metric_falls_back_to_vindex_header() {
         .await
         .unwrap();
     for (file_size, index_meta) in [
-        (index.len() as i64, br#"{"metric":"euclidean"}"#.to_vec()),
+        (index.len() as i64, br#"{"metric":"cosine"}"#.to_vec()),
         (0, b"{}".to_vec()),
         (-1, b"{}".to_vec()),
     ] {
@@ -2121,6 +2137,7 @@ async fn filtered_rerank_rejects_metric_from_a_skipped_shard() {
         schema_fields: table.schema().fields(),
         next_row_id: snapshot.next_row_id(),
         filter: None,
+        row_range: None,
     };
     let error = evaluate_vector_search(evaluation, &entries, &query)
         .await

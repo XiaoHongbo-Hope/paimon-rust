@@ -18,21 +18,20 @@
 //! Manifest and routing model formats shared with Paimon Java.
 
 use super::index_file_path::IndexFileLocation;
+use super::RowRange;
 use crate::io::{FileIO, FileRead};
-use crate::spec::{IndexFileMeta, IndexManifestEntry};
+use crate::spec::{
+    DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta, IndexManifestEntry,
+};
 use crate::{Error, Result};
-use paimon_vindex_core::distance::{fvec_l2sqr, fvec_normalize, MetricType};
-use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use paimon_vindex_core::distance::MetricType;
+use paimon_vindex_core::index::CentroidRouter;
+use std::collections::{BTreeMap, HashSet};
 
 const META_MAGIC: &[u8; 8] = b"PAIMCENT";
-const META_HEADER: usize = 22;
-const ROUTER_MAGIC: &[u8; 8] = b"PVROUT01";
-const ROUTER_HEADER: usize = 20;
-const MAX_ENVELOPE: usize = 65536;
-const MAX_CENTERS_BYTES: usize = 512 * 1024 * 1024;
-pub(super) const EMPTY_SHARD: &[u8] = b"PCEMPTY1";
+const LEGACY_META_HEADER: usize = 14;
+const META_HEADER: usize = 30;
+const META_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
@@ -41,42 +40,87 @@ pub(super) enum Role {
     Bitmap(usize),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Descriptor<'a> {
-    pub(super) model_id: &'a str,
-    pub(super) version: u8,
     pub(super) role: Role,
+    pub(super) batch: Option<BatchRange>,
     pub(super) payload: Option<&'a [u8]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct BatchRange {
+    pub(super) offset: i64,
+    pub(super) size: i64,
+}
+
+impl BatchRange {
+    pub(super) fn new(offset: i64, size: i64) -> Result<Self> {
+        if offset < 0 || size <= 0 || offset.checked_add(size).is_none() {
+            return Err(invalid("Invalid centroid batch range"));
+        }
+        Ok(Self { offset, size })
+    }
+
+    pub(super) fn row_range(self, meta: &GlobalIndexMeta) -> Result<RowRange> {
+        if self.offset + self.size > manifest_range_size(meta)? {
+            return Err(invalid("Centroid batch exceeds its manifest row range"));
+        }
+        let start = meta.row_range_start + self.offset;
+        Ok(RowRange::new(start, start + (self.size - 1)))
+    }
+}
+
+fn manifest_range_size(meta: &GlobalIndexMeta) -> Result<i64> {
+    meta.row_range_end
+        .checked_sub(meta.row_range_start)
+        .and_then(|n| n.checked_add(1))
+        .filter(|&n| meta.row_range_start >= 0 && n > 0)
+        .ok_or_else(|| invalid("Invalid centroid row range"))
 }
 
 impl<'a> Descriptor<'a> {
     pub(super) fn is_empty_router(file: &'a IndexFileMeta) -> Result<bool> {
-        Ok(Self::parse(file)?.is_some_and(|descriptor| descriptor.role == Role::Router(0)))
+        Ok(Self::is_router(file)
+            && Self::parse(file)?.is_some_and(|descriptor| descriptor.role == Role::Router(0)))
     }
 
     pub(super) fn is_wrapped(file: &IndexFileMeta) -> bool {
-        file.global_index_meta
-            .as_ref()
-            .and_then(|meta| meta.index_meta.as_deref())
-            .is_some_and(|bytes| bytes.starts_with(META_MAGIC))
+        Self::bytes(file).is_some()
     }
 
-    pub(super) fn has_bitmaps(file: &IndexFileMeta) -> bool {
+    fn bytes(file: &IndexFileMeta) -> Option<&[u8]> {
         file.global_index_meta
-            .as_ref()
-            .and_then(|meta| meta.index_meta.as_deref())
-            .is_some_and(|bytes| {
-                bytes.starts_with(META_MAGIC) && bytes.get(META_MAGIC.len()) == Some(&2)
-            })
-    }
-
-    pub(super) fn parse(file: &'a IndexFileMeta) -> Result<Option<Self>> {
-        let Some(bytes) = file
-            .global_index_meta
             .as_ref()
             .and_then(|meta| meta.index_meta.as_deref())
             .filter(|bytes| bytes.starts_with(META_MAGIC))
-        else {
-            return Ok(None);
+    }
+
+    pub(super) fn is_router(file: &IndexFileMeta) -> bool {
+        Self::bytes(file).is_some_and(|bytes| bytes.get(9) == Some(&b'R'))
+    }
+
+    pub(super) fn has_bitmaps(file: &IndexFileMeta) -> bool {
+        Self::is_wrapped(file)
+            && file
+                .global_index_meta
+                .as_ref()
+                .and_then(|meta| meta.extra_field_ids.as_ref())
+                .is_some_and(|fields| !fields.is_empty())
+    }
+
+    pub(super) fn parse(file: &'a IndexFileMeta) -> Result<Option<Self>> {
+        // Legacy routers and shards are shorter than the current header.
+        // Bitmaps are decoded with their router's format when grouping.
+        Self::bytes(file)
+            .map(|bytes| Self::decode(file, bytes, bytes.len() < META_HEADER))
+            .transpose()
+    }
+
+    fn decode(file: &IndexFileMeta, bytes: &'a [u8], legacy: bool) -> Result<Self> {
+        let header = if legacy {
+            LEGACY_META_HEADER
+        } else {
+            META_HEADER
         };
         let invalid = || {
             invalid(format!(
@@ -84,69 +128,154 @@ impl<'a> Descriptor<'a> {
                 file.file_name
             ))
         };
-        if bytes.len() < META_HEADER {
+        if bytes.len() < header || bytes[8] != META_VERSION {
             return Err(invalid());
         }
         let count = read_u32(bytes, 10, true);
-        let id_len = read_u32(bytes, 14, true) as usize;
-        let payload_len = read_u32(bytes, 18, true) as i32;
-        let version = bytes[8];
-        let role = match (version, bytes[9]) {
-            (1 | 2, 1) => Role::Router(count as usize),
-            (1 | 2, 2) => Role::Shard(count as usize),
-            (2, 3) => Role::Bitmap(count as usize),
-            _ => return Err(invalid()),
-        };
-        if count > i32::MAX as u32
-            || id_len == 0
-            || payload_len < -1
-            || Some(bytes.len() - META_HEADER) != id_len.checked_add(payload_len.max(0) as usize)
-        {
+        if count > i32::MAX as u32 {
             return Err(invalid());
         }
-        let rest = &bytes[META_HEADER..];
-        let model_id = std::str::from_utf8(&rest[..id_len]).map_err(|_| invalid())?;
-        Ok(Some(Self {
-            model_id,
-            version,
+        let role = match bytes[9] {
+            b'R' => Role::Router(count as usize),
+            b'S' => Role::Shard(count as usize),
+            b'B' => Role::Bitmap(count as usize),
+            _ => return Err(invalid()),
+        };
+        let batch = if legacy {
+            match role {
+                Role::Router(_) => None,
+                _ => Some(BatchRange::new(
+                    0,
+                    manifest_range_size(file.global_index_meta.as_ref().unwrap())?,
+                )?),
+            }
+        } else {
+            let offset = i64::from_be_bytes(bytes[14..22].try_into().unwrap());
+            let size = i64::from_be_bytes(bytes[22..30].try_into().unwrap());
+            match role {
+                Role::Router(_) if offset == 0 && size == 0 => None,
+                Role::Router(_) => return Err(invalid()),
+                _ => Some(BatchRange::new(offset, size)?),
+            }
+        };
+        Ok(Self {
             role,
-            payload: (payload_len >= 0).then_some(&rest[id_len..]),
-        }))
+            batch,
+            payload: (bytes.len() > header).then_some(&bytes[header..]),
+        })
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let (role, count) = match self.role {
-            Role::Router(count) => (1, count),
-            Role::Shard(id) => (2, id),
-            Role::Bitmap(id) => (3, id),
+            Role::Router(count) => (b'R', count),
+            Role::Shard(id) => (b'S', id),
+            Role::Bitmap(id) => (b'B', id),
         };
-        let int =
-            |value| i32::try_from(value).map_err(|_| invalid("Centroid descriptor is too large"));
-        let mut bytes = META_MAGIC.to_vec();
-        bytes.extend([self.version, role]);
-        bytes.extend(int(count)?.to_be_bytes());
-        bytes.extend(int(self.model_id.len())?.to_be_bytes());
-        bytes.extend(
-            self.payload
-                .map(|bytes| int(bytes.len()))
-                .transpose()?
-                .unwrap_or(-1)
-                .to_be_bytes(),
-        );
-        bytes.extend(self.model_id.as_bytes());
-        bytes.extend(self.payload.unwrap_or_default());
+        let count =
+            i32::try_from(count).map_err(|_| invalid("Centroid descriptor value is too large"))?;
+        let (offset, size) = match (self.role, self.batch) {
+            (Role::Router(_), None) => (0, 0),
+            (Role::Shard(_) | Role::Bitmap(_), Some(batch)) => (batch.offset, batch.size),
+            _ => return Err(invalid("Invalid centroid descriptor batch")),
+        };
+        let payload = self.payload.unwrap_or_default();
+        let mut bytes = Vec::with_capacity(META_HEADER + payload.len());
+        bytes.extend_from_slice(META_MAGIC);
+        bytes.extend([META_VERSION, role]);
+        bytes.extend(count.to_be_bytes());
+        bytes.extend(offset.to_be_bytes());
+        bytes.extend(size.to_be_bytes());
+        bytes.extend_from_slice(payload);
         Ok(bytes)
     }
+
+    pub(super) fn router_metric(&self) -> Result<MetricType> {
+        match self.payload {
+            Some(b"l2") => Ok(MetricType::L2),
+            Some(b"inner_product") => Ok(MetricType::InnerProduct),
+            Some(b"cosine") => Ok(MetricType::Cosine),
+            _ => Err(invalid("Invalid centroid routing metric")),
+        }
+    }
+
+    pub(super) fn local_nlist(&self) -> Result<usize> {
+        let bytes: [u8; 4] = self
+            .payload
+            .and_then(|payload| payload.try_into().ok())
+            .ok_or_else(|| invalid("Invalid centroid shard local nlist"))?;
+        let count = i32::from_be_bytes(bytes);
+        if count <= 0 {
+            return Err(invalid("Invalid centroid shard local nlist"));
+        }
+        Ok(count as usize)
+    }
+}
+
+pub(super) fn stores_local_nlist(index_type: &str, metric: MetricType) -> bool {
+    metric == MetricType::L2 && matches!(index_type, "ivf-flat" | "ivf-pq")
 }
 
 pub(super) struct Generation<'a> {
     pub(super) router: &'a IndexManifestEntry,
     pub(super) descriptor: Descriptor<'a>,
-    pub(super) shards: BTreeMap<usize, &'a IndexManifestEntry>,
-    pub(super) bitmaps: BTreeMap<usize, &'a IndexManifestEntry>,
-    pub(super) bitmap_schema_id: Option<i64>,
+    pub(super) batches: BTreeMap<BatchRange, Batch<'a>>,
     pub(super) vector_count: u64,
     pub(super) files: Vec<&'a IndexManifestEntry>,
+    legacy: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Batch<'a> {
+    pub(super) shards: BTreeMap<usize, &'a IndexManifestEntry>,
+    pub(super) local_nlists: BTreeMap<usize, usize>,
+    pub(super) bitmaps: BTreeMap<i32, &'a IndexManifestEntry>,
+    pub(super) bitmap_schema_id: Option<i64>,
+    pub(super) vector_count: u64,
+}
+
+impl Generation<'_> {
+    pub(super) fn extend_file(&self, file: &IndexFileMeta, end: i64) -> Result<IndexFileMeta> {
+        let mut extended = file.clone();
+        let meta = extended.global_index_meta.as_mut().unwrap();
+        if self.legacy {
+            // Keep the original file's row IDs when extending a legacy range.
+            let bytes = Descriptor::bytes(file).unwrap();
+            meta.index_meta = Some(Descriptor::decode(file, bytes, true)?.encode()?);
+        }
+        meta.row_range_end = end;
+        Ok(extended)
+    }
+}
+
+type GenerationKey<'a> = (&'a [u8], i32, &'a str, i32, i64, i64);
+
+fn generation_key(entry: &IndexManifestEntry) -> GenerationKey<'_> {
+    let file = &entry.index_file;
+    let meta = file.global_index_meta.as_ref().unwrap();
+    (
+        &entry.partition,
+        entry.bucket,
+        &file.index_type,
+        meta.index_field_id,
+        meta.row_range_start,
+        meta.row_range_end,
+    )
+}
+
+pub(super) fn check_complete_retirement(
+    retired: &[IndexManifestEntry],
+    retained: &[IndexManifestEntry],
+) -> Result<()> {
+    let retired: HashSet<_> = retired.iter().map(generation_key).collect();
+    for generation in group(retained)? {
+        if retired.contains(&generation_key(generation.router)) {
+            return Err(invalid(format!(
+                "Cannot partially retire a complete centroid generation for '{}'",
+                generation.router.index_file.file_name
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn group<'a>(
@@ -156,55 +285,42 @@ pub(super) fn group<'a>(
     // generation can be moved to a new range by a constant row-ID offset.
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
     for entry in entries {
-        let file = &entry.index_file;
-        let Some(descriptor) = Descriptor::parse(file)? else {
+        let Some(bytes) = Descriptor::bytes(&entry.index_file) else {
             continue;
         };
-        let meta = file.global_index_meta.as_ref().unwrap();
         grouped
-            .entry((
-                entry.partition.as_slice(),
-                entry.bucket,
-                file.index_type.as_str(),
-                meta.index_field_id,
-                meta.row_range_start,
-                meta.row_range_end,
-            ))
+            .entry(generation_key(entry))
             .or_default()
-            .push((entry, descriptor));
+            .push((entry, bytes));
     }
     grouped
         .into_values()
         .map(|files| {
-            let (router, descriptor) = files
+            let (router, bytes) = files
                 .iter()
-                .find(|(_, desc)| matches!(desc.role, Role::Router(_)))
+                .find(|(_, bytes)| bytes.get(9) == Some(&b'R'))
                 .ok_or_else(|| invalid("Centroid generation has no routing model"))?;
             let router = *router;
-            let mut shards = BTreeMap::new();
-            let mut bitmaps = BTreeMap::new();
-            let mut bitmap_schema_id = None;
-            let mut vector_count = 0u64;
+            let legacy = bytes.len() < META_HEADER;
+            let descriptor = Descriptor::decode(&router.index_file, bytes, legacy)?;
+            let mut batches = BTreeMap::<BatchRange, Batch<'_>>::new();
             let mut router_count = 0;
             let Role::Router(nlist) = descriptor.role else {
                 unreachable!()
             };
             let meta = router.index_file.global_index_meta.as_ref().unwrap();
-            let range_len =
-                meta.row_range_end
-                    .checked_sub(meta.row_range_start)
-                    .and_then(|n| n.checked_add(1))
-                    .filter(|&n| meta.row_range_start >= 0 && n > 0)
-                    .ok_or_else(|| invalid("Invalid centroid row range"))? as u64;
+            let range_len = manifest_range_size(meta)?;
             let invalid = || {
                 invalid(format!(
-                    "Incomplete or conflicting centroid generation '{}'",
-                    descriptor.model_id
+                    "Incomplete or conflicting centroid generation for '{}'",
+                    router.index_file.file_name
                 ))
             };
+            let metric = descriptor.router_metric()?;
+            let router_source = source_meta(meta)?;
+            let has_local_nlist = stores_local_nlist(&router.index_file.index_type, metric);
             let extra = meta.extra_field_ids.as_deref().unwrap_or_default();
-            if (descriptor.version == 2) == extra.is_empty()
-                || extra.contains(&meta.index_field_id)
+            if extra.contains(&meta.index_field_id)
                 || extra
                     .iter()
                     .enumerate()
@@ -212,149 +328,103 @@ pub(super) fn group<'a>(
             {
                 return Err(invalid());
             }
-            for (entry, desc) in &files {
-                if desc.model_id != descriptor.model_id
-                    || desc.version != descriptor.version
-                    || entry.index_file.file_size <= 0
-                    || entry.index_file.row_count < 0
-                    || entry
-                        .index_file
-                        .global_index_meta
-                        .as_ref()
-                        .unwrap()
-                        .source_meta
-                        != meta.source_meta
-                    || entry
-                        .index_file
-                        .global_index_meta
-                        .as_ref()
-                        .unwrap()
-                        .extra_field_ids
-                        != meta.extra_field_ids
+            for (entry, bytes) in &files {
+                let file = &entry.index_file;
+                let file_meta = file.global_index_meta.as_ref().unwrap();
+                let desc = Descriptor::decode(file, bytes, legacy)?;
+                let source = source_meta(file_meta)?;
+                if file.file_size < 0
+                    || file.row_count < 0
+                    || source.scan_snapshot_id() < router_source.scan_snapshot_id()
+                    || file_meta.extra_field_ids != meta.extra_field_ids
+                    || (legacy && file_meta.source_meta != meta.source_meta)
                 {
                     return Err(invalid());
                 }
                 match desc.role {
-                    Role::Router(_) => {
+                    Role::Router(count) => {
                         router_count += 1;
-                        if entry.index_file.row_count != 0 {
+                        if file.row_count != 0 || (file.file_size == 0) != (count == 0) {
                             return Err(invalid());
                         }
                     }
                     Role::Shard(id) => {
-                        if id >= nlist || shards.insert(id, *entry).is_some() {
-                            return Err(invalid());
-                        }
-                        vector_count = vector_count
-                            .checked_add(entry.index_file.row_count as u64)
-                            .ok_or_else(invalid)?;
-                    }
-                    Role::Bitmap(id) => {
-                        if id >= nlist || bitmaps.insert(id, *entry).is_some() {
-                            return Err(invalid());
-                        }
-                        let schema_id =
-                            super::centroid_bitmap::schema_id(desc.payload.ok_or_else(invalid)?)?;
-                        if bitmap_schema_id
-                            .replace(schema_id)
-                            .is_some_and(|previous| previous != schema_id)
+                        let batch = batches.entry(desc.batch.unwrap()).or_default();
+                        if file.file_size == 0
+                            || file.row_count == 0
+                            || id >= nlist
+                            || batch.shards.insert(id, *entry).is_some()
                         {
                             return Err(invalid());
                         }
+                        if has_local_nlist {
+                            batch.local_nlists.insert(id, desc.local_nlist()?);
+                        } else if desc.payload.is_some() {
+                            return Err(invalid());
+                        }
+                        batch.vector_count = batch
+                            .vector_count
+                            .checked_add(file.row_count as u64)
+                            .ok_or_else(invalid)?;
+                    }
+                    Role::Bitmap(id) => {
+                        let field = id as i32;
+                        let batch = batches.entry(desc.batch.unwrap()).or_default();
+                        let schema_id = source.source_schema_id();
+                        if !extra.contains(&field)
+                            || file.file_size == 0
+                            || schema_id < 0
+                            || batch.bitmap_schema_id.is_some_and(|id| id != schema_id)
+                            || batch.bitmaps.insert(field, *entry).is_some()
+                        {
+                            return Err(invalid());
+                        }
+                        batch.bitmap_schema_id = Some(schema_id);
                     }
                 }
             }
-            if router_count != 1
-                || shards.len() != nlist
-                || vector_count > range_len
-                || (nlist != 0 && vector_count == 0)
-            {
+            if router_count != 1 || (nlist == 0) != batches.is_empty() {
                 return Err(invalid());
             }
-            if descriptor.version == 2
-                && shards.iter().any(|(id, shard)| {
-                    let count = shard.index_file.row_count;
-                    bitmaps.get(id).map(|entry| entry.index_file.row_count)
-                        != (count > 0).then_some(count)
-                })
-            {
-                return Err(invalid());
+            let mut previous_end = 0;
+            for (range, batch) in &batches {
+                let end = range.offset + range.size;
+                if range.offset < previous_end
+                    || end > range_len
+                    || batch.vector_count == 0
+                    || batch.vector_count > range.size as u64
+                    || batch.bitmaps.len() != extra.len()
+                    || batch
+                        .bitmaps
+                        .values()
+                        .any(|entry| entry.index_file.row_count as u64 != batch.vector_count)
+                {
+                    return Err(invalid());
+                }
+                previous_end = end;
             }
             Ok(Generation {
                 router,
-                descriptor: Descriptor::parse(&router.index_file)?.unwrap(),
-                shards,
-                bitmaps,
-                bitmap_schema_id,
-                vector_count,
+                descriptor,
+                vector_count: batches.values().map(|batch| batch.vector_count).sum(),
+                batches,
                 files: files.into_iter().map(|(entry, _)| entry).collect(),
+                legacy,
             })
         })
         .collect()
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Envelope<'a> {
-    version: u8,
-    shard_mode: &'a str,
-    model_id: &'a str,
+pub(super) fn source_meta(meta: &GlobalIndexMeta) -> Result<DataEvolutionIndexSourceMeta> {
+    DataEvolutionIndexSourceMeta::deserialize(meta.source_meta.as_deref().unwrap_or_default())
 }
 
 pub(super) struct Router {
     pub(super) metric: MetricType,
-    pub(super) dimension: usize,
-    centers: Vec<f32>,
+    pub(super) model: CentroidRouter,
 }
 
 impl Router {
-    pub(super) fn new(metric: MetricType, dimension: usize, centers: Vec<f32>) -> Result<Self> {
-        if dimension == 0
-            || dimension > i32::MAX as usize
-            || !centers.len().is_multiple_of(dimension)
-            || centers.is_empty()
-            || centers.len() > MAX_CENTERS_BYTES / 4
-            || centers.iter().any(|value| !value.is_finite())
-        {
-            return Err(invalid("Invalid centroid routing centers or dimensions"));
-        }
-        Ok(Self {
-            metric,
-            dimension,
-            centers,
-        })
-    }
-
-    pub(super) fn nlist(&self) -> usize {
-        self.centers.len() / self.dimension
-    }
-
-    pub(super) fn encode(&self, model_id: &str) -> Result<Vec<u8>> {
-        let mut bytes = Self::encode_empty(model_id)?;
-        bytes.reserve(ROUTER_HEADER + self.centers.len() * 4);
-        bytes.extend(ROUTER_MAGIC);
-        bytes.extend((self.dimension as u32).to_le_bytes());
-        bytes.extend((self.nlist() as u32).to_le_bytes());
-        bytes.extend((self.metric as u32).to_le_bytes());
-        for center in &self.centers {
-            bytes.extend(center.to_le_bytes());
-        }
-        Ok(bytes)
-    }
-
-    pub(super) fn encode_empty(model_id: &str) -> Result<Vec<u8>> {
-        let header = serde_json::to_vec(&Envelope {
-            version: 1,
-            shard_mode: "centroid-based",
-            model_id,
-        })
-        .map_err(|error| invalid(format!("Cannot encode centroid router envelope: {error}")))?;
-        let mut bytes = Vec::with_capacity(4 + header.len());
-        bytes.extend((header.len() as u32).to_be_bytes());
-        bytes.extend(&header);
-        Ok(bytes)
-    }
-
     pub(super) async fn load(
         file_io: &FileIO,
         table_path: &str,
@@ -367,101 +437,27 @@ impl Router {
         let path = IndexFileLocation::Global { table_path }
             .resolve(&file.file_name, file.external_path.as_deref());
         let size = usize::try_from(file.file_size).unwrap_or_default();
-        if !(4 + ROUTER_HEADER..=4 + MAX_ENVELOPE + ROUTER_HEADER + MAX_CENTERS_BYTES)
-            .contains(&size)
-        {
+        if !(CentroidRouter::HEADER_BYTES..=CentroidRouter::MAX_SERIALIZED_BYTES).contains(&size) {
             return Err(invalid("Invalid centroid routing file size"));
         }
         let input = file_io.new_input(&path)?.reader().await?;
         let bytes = input.read(0..size as u64).await?;
-        Self::decode(&bytes, descriptor.model_id, nlist)
+        let router = Self::decode(&bytes, nlist)?;
+        if router.metric != descriptor.router_metric()? {
+            return Err(invalid("Routing metric differs from manifest metadata"));
+        }
+        Ok(router)
     }
 
-    fn decode(bytes: &[u8], model_id: &str, nlist: usize) -> Result<Self> {
-        let invalid = || {
-            invalid(format!(
-                "Invalid centroid routing payload for model '{model_id}'"
-            ))
-        };
-        if bytes.len() < 4 {
+    fn decode(payload: &[u8], nlist: usize) -> Result<Self> {
+        let invalid = || invalid("Invalid centroid routing payload");
+        let model = CentroidRouter::deserialize(payload).map_err(router_error)?;
+        if model.nlist() != nlist {
             return Err(invalid());
         }
-        let len = read_u32(bytes, 0, true) as usize;
-        if len == 0 || len > MAX_ENVELOPE || bytes.len() < 4 + len + ROUTER_HEADER {
-            return Err(invalid());
-        }
-        let header: Envelope<'_> =
-            serde_json::from_slice(&bytes[4..4 + len]).map_err(|_| invalid())?;
-        let payload = &bytes[4 + len..];
-        if header.version != 1
-            || header.shard_mode != "centroid-based"
-            || header.model_id != model_id
-            || !payload.starts_with(ROUTER_MAGIC)
-        {
-            return Err(invalid());
-        }
-        let dimension = read_u32(payload, 8, false) as usize;
-        if read_u32(payload, 12, false) as usize != nlist
-            || dimension.checked_mul(nlist).and_then(|n| n.checked_mul(4))
-                != Some(payload.len() - ROUTER_HEADER)
-        {
-            return Err(invalid());
-        }
+        // Vector Index 0.6.0 validates the metric in the header but exposes no getter.
         let metric = MetricType::from_code(read_u32(payload, 16, false)).ok_or_else(invalid)?;
-        let centers = payload[ROUTER_HEADER..]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect();
-        Self::new(metric, dimension, centers)
-    }
-
-    fn distances<'a>(
-        &'a self,
-        vector: &'a [f32],
-    ) -> Result<impl Iterator<Item = (usize, f32)> + 'a> {
-        if vector.len() != self.dimension || vector.iter().any(|value| !value.is_finite()) {
-            return Err(invalid(format!(
-                "Centroid routing expects {} finite coordinates, got {}",
-                self.dimension,
-                vector.len()
-            )));
-        }
-        let mut point = Cow::Borrowed(vector);
-        if self.metric == MetricType::Cosine {
-            fvec_normalize(point.to_mut());
-        }
-        // Like native training, coarse assignment is Euclidean in the metric's
-        // training space, including when the local index ranks by inner product.
-        Ok(self
-            .centers
-            .chunks_exact(self.dimension)
-            .enumerate()
-            .map(move |(id, center)| (id, fvec_l2sqr(&point, center))))
-    }
-
-    pub(super) fn nearest(&self, vector: &[f32]) -> Result<Vec<usize>> {
-        let mut distances = self.distances(vector)?.collect::<Vec<_>>();
-        if distances.iter().any(|(_, distance)| !distance.is_finite()) {
-            return Err(invalid("Non-finite centroid distance"));
-        }
-        distances.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        Ok(distances.into_iter().map(|(id, _)| id).collect())
-    }
-
-    pub(super) fn assign(&self, vector: &[f32]) -> Result<usize> {
-        let mut nearest = (0, f32::INFINITY);
-        for (id, distance) in self.distances(vector)? {
-            if !distance.is_finite() {
-                return Err(invalid("Non-finite centroid distance"));
-            }
-            if distance < nearest.1 {
-                nearest = (id, distance);
-            }
-        }
-        Ok(nearest.0)
+        Ok(Self { metric, model })
     }
 }
 
@@ -473,17 +469,6 @@ pub(super) fn index_identity_extra_fields(file: &IndexFileMeta) -> Option<&[i32]
     } else {
         meta.extra_field_ids.as_deref()
     }
-}
-
-pub(super) fn payload_options(descriptor: &Descriptor<'_>) -> Result<HashMap<String, String>> {
-    descriptor
-        .payload
-        .map(|payload| {
-            serde_json::from_slice(payload)
-                .map_err(|error| invalid(format!("Invalid centroid scoring metadata: {error}")))
-        })
-        .transpose()
-        .map(Option::unwrap_or_default)
 }
 
 pub(super) fn automatic_width(
@@ -529,5 +514,12 @@ pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::DataInvalid {
         message: message.into(),
         source: None,
+    }
+}
+
+pub(super) fn router_error(error: std::io::Error) -> Error {
+    Error::DataInvalid {
+        message: format!("Invalid centroid router: {error}"),
+        source: Some(Box::new(error)),
     }
 }

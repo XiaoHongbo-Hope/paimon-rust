@@ -56,7 +56,7 @@ use crate::vindex::reader::VindexVectorGlobalIndexReader;
 use crate::vindex::{is_vindex_index_type, vector_search_timing_enabled};
 use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch};
 use arrow_select::interleave::interleave_record_batch;
-use futures::{stream, TryStreamExt};
+use futures::{future::try_join_all, stream, TryStreamExt};
 use paimon_vindex_core::blas::sgemm_a_bt;
 use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::io::SeekRead;
@@ -77,6 +77,7 @@ use multi_vector::{ListScorer, ListScoring};
 
 /// Owns the queries and executes the snapshot-scoped plan from `DeVectorScan`.
 pub(super) struct DeVectorRead {
+    row_range: Option<RowRange>,
     vector_searches: Vec<VectorSearch>,
     max_sim: bool,
 }
@@ -110,11 +111,24 @@ impl DeVectorRead {
         Ok(Self {
             vector_searches,
             max_sim: false,
+            row_range: None,
         })
     }
 
     pub(super) fn with_max_sim(mut self) -> Self {
         self.max_sim = true;
+        self
+    }
+
+    pub(super) fn with_row_range(mut self, range: Option<RowRange>) -> Self {
+        self.row_range = range;
+        self
+    }
+
+    pub(super) fn with_expected_distance_metric(mut self, metric: Option<&str>) -> Self {
+        for search in &mut self.vector_searches {
+            search.expected_distance_metric = metric.map(str::to_string);
+        }
         self
     }
 
@@ -281,6 +295,7 @@ impl DeVectorRead {
                     schema_fields: pinned_table.schema().fields(),
                     next_row_id,
                     filter: filter.as_ref(),
+                    row_range: self.row_range.as_ref(),
                 },
                 &index_entries,
                 &vector_searches,
@@ -328,7 +343,7 @@ async fn execute_vector_file_work(
     batch_index_parallelism: usize,
     allow_buffered_read: bool,
 ) -> crate::Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
-    let (hits, timing) = execute_vector_file_probes(
+    execute_vector_file_probes(
         evaluation,
         work,
         metric_check,
@@ -337,8 +352,7 @@ async fn execute_vector_file_work(
         vec![],
         allow_buffered_read,
     )
-    .await?;
-    Ok((hits.into_iter().map(|hits| hits.standard).collect(), timing))
+    .await
 }
 
 async fn execute_vector_file_probes(
@@ -349,7 +363,7 @@ async fn execute_vector_file_probes(
     batch_index_parallelism: usize,
     probes: Vec<centroid::Probe>,
     allow_buffered_read: bool,
-) -> crate::Result<(Vec<centroid::ProbeMatches<ScoredRowIds>>, IndexSearchTiming)> {
+) -> crate::Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
     let timing_enabled = vector_search_timing_enabled();
     let concurrency = CoreOptions::new(evaluation.table_options).global_index_thread_num()?;
     let global_meta = work
@@ -388,16 +402,17 @@ async fn execute_vector_file_probes(
         work.entry.index_file.external_path.as_deref(),
     );
     let file_name = work.entry.index_file.file_name.clone();
+    let metric_file = VectorMetricCheck::file_key(&work.entry.index_file).to_owned();
     let file_size = work.entry.index_file.file_size as u64;
     let descriptor = super::centroid_index::Descriptor::parse(&work.entry.index_file)?;
-    let index_meta_bytes = match &descriptor {
-        Some(descriptor) => descriptor.payload.unwrap_or_default().to_vec(),
-        None => global_meta.index_meta.clone().unwrap_or_default(),
-    };
-    let row_range_start = global_meta.row_range_start;
-    let max_centroid_label = descriptor
-        .is_some()
-        .then(|| global_meta.row_range_end.abs_diff(row_range_start));
+    let batch_range = descriptor
+        .and_then(|descriptor| descriptor.batch)
+        .map(|batch| batch.row_range(global_meta))
+        .transpose()?;
+    let row_range_start = batch_range
+        .as_ref()
+        .map_or(global_meta.row_range_start, RowRange::from);
+    let max_centroid_label = batch_range.map(|range| range.to().abs_diff(range.from()));
     let mut vector_searches = work.queries;
     let options = if let Some(resolved) = work.resolved {
         if resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
@@ -461,7 +476,7 @@ async fn execute_vector_file_probes(
             .is_some_and(|row_ids| row_ids.is_empty())
     }) {
         return Ok((
-            vec![centroid::ProbeMatches::standard(ScoredRowIds::empty()); vector_searches.len()],
+            vec![ScoredRowIds::empty(); vector_searches.len()],
             IndexSearchTiming::default(),
         ));
     }
@@ -472,7 +487,7 @@ async fn execute_vector_file_probes(
     let query_count = vector_searches.len();
     let mut file_reader_open = Duration::ZERO;
     let mut full_file_read = None;
-    let io_meta = GlobalIndexIOMeta::new(file_name.clone(), file_size, index_meta_bytes);
+    let io_meta = GlobalIndexIOMeta::new(file_name.clone(), file_size, Vec::new());
     let results = match tokio::runtime::Handle::try_current() {
         Ok(runtime) => {
             let file_reader_open_start = timing_enabled.then(Instant::now);
@@ -506,6 +521,7 @@ async fn execute_vector_file_probes(
                     parallelism: batch_index_parallelism,
                     list_row_count,
                     metrics: metric_check,
+                    metric_file,
                     post_filter,
                     probes,
                 },
@@ -536,6 +552,7 @@ async fn execute_vector_file_probes(
                     parallelism: batch_index_parallelism,
                     list_row_count,
                     metrics: metric_check,
+                    metric_file,
                     post_filter,
                     probes,
                 },
@@ -587,12 +604,7 @@ async fn execute_vector_file_probes(
     };
     let results = results
         .into_iter()
-        .map(|hits| {
-            Ok(centroid::ProbeMatches {
-                standard: convert(hits.standard)?,
-                joint: hits.joint.map(&convert).transpose()?,
-            })
-        })
+        .map(convert)
         .collect::<crate::Result<Vec<_>>>()?;
     Ok::<_, crate::Error>((
         results,
@@ -619,7 +631,7 @@ async fn execute_vindex_searches<S: SeekRead + 'static, G: Send + 'static>(
     file_name: String,
     context: VectorIndexSearchContext,
     guard: G,
-) -> crate::Result<Vec<centroid::ProbeMatches<centroid::NativeMatches>>> {
+) -> crate::Result<Vec<centroid::NativeMatches>> {
     if context.post_filter.is_some() {
         return execute_post_filter_vindex_searches(
             io_meta,
@@ -629,12 +641,7 @@ async fn execute_vindex_searches<S: SeekRead + 'static, G: Send + 'static>(
             context,
             guard,
         )
-        .await
-        .map(|hits| {
-            hits.into_iter()
-                .map(centroid::ProbeMatches::standard)
-                .collect()
-        });
+        .await;
     }
     let panic_context = if vector_searches.len() > 1 {
         "vindex global-index batch search task failed"
@@ -651,9 +658,10 @@ async fn execute_vindex_searches<S: SeekRead + 'static, G: Send + 'static>(
             &context.probes,
             source,
             |metadata| {
-                context
-                    .metrics
-                    .check(RawVectorMetric::from_vindex(metadata.metric))
+                context.metrics.check(
+                    &context.metric_file,
+                    RawVectorMetric::from_vindex(metadata.metric),
+                )
             },
         )
         .map_err(|e| crate::Error::DataInvalid {
@@ -689,6 +697,7 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
         }
         let source = source.take();
         let metrics = context.metrics.clone();
+        let metric_file = context.metric_file.clone();
         let task = move || {
             let rows = reader.visit_batch_vector_search_validated(
                 &batch,
@@ -697,7 +706,9 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                         crate::table::search_task::invalid("Vector reader was not retained")
                     })
                 },
-                |metadata| metrics.check(RawVectorMetric::from_vindex(metadata.metric)),
+                |metadata| {
+                    metrics.check(&metric_file, RawVectorMetric::from_vindex(metadata.metric))
+                },
             )?;
             Ok((rows, reader))
         };
@@ -759,16 +770,37 @@ pub(super) struct VectorSearchEvaluation<'a> {
     pub(super) schema_fields: &'a [DataField],
     pub(super) next_row_id: Option<i64>,
     pub(super) filter: Option<&'a Predicate>,
+    pub(super) row_range: Option<&'a RowRange>,
+}
+
+#[derive(Default)]
+struct VectorMetricState {
+    persisted: Option<RawVectorMetric>,
+    validated_files: HashSet<String>,
+    resolved: Option<RawVectorMetric>,
 }
 
 #[derive(Clone)]
 struct VectorMetricCheck {
-    persisted: Arc<std::sync::Mutex<Option<RawVectorMetric>>>,
+    state: Arc<std::sync::Mutex<VectorMetricState>>,
     requested: Option<RawVectorMetric>,
 }
 
 impl VectorMetricCheck {
-    fn check(&self, metric: RawVectorMetric) -> crate::Result<()> {
+    fn file_key(file: &IndexFileMeta) -> &str {
+        file.external_path.as_deref().unwrap_or(&file.file_name)
+    }
+
+    fn lock_state(&self) -> crate::Result<std::sync::MutexGuard<'_, VectorMetricState>> {
+        self.state
+            .lock()
+            .map_err(|error| crate::Error::UnexpectedError {
+                message: format!("Vector metric validation lock poisoned: {error}"),
+                source: None,
+            })
+    }
+
+    fn check(&self, file: &str, metric: RawVectorMetric) -> crate::Result<()> {
         if self.requested.is_some_and(|requested| requested != metric) {
             return Err(crate::Error::ConfigInvalid {
                 message: format!(
@@ -777,20 +809,17 @@ impl VectorMetricCheck {
                 ),
             });
         }
-        let mut persisted =
-            self.persisted
-                .lock()
-                .map_err(|error| crate::Error::UnexpectedError {
-                    message: format!("Vector metric validation lock poisoned: {error}"),
-                    source: None,
-                })?;
-        if persisted.is_some_and(|previous| previous != metric) {
+        let mut state = self.lock_state()?;
+        if state.persisted.is_some_and(|previous| previous != metric) {
             return Err(crate::Error::DataInvalid {
                 message: "Cannot merge vector indexes with different metrics".to_string(),
                 source: None,
             });
         }
-        *persisted = Some(metric);
+        state.persisted = Some(metric);
+        if !state.validated_files.contains(file) {
+            state.validated_files.insert(file.to_owned());
+        }
         Ok(())
     }
 }
@@ -800,6 +829,7 @@ struct VectorIndexSearchContext {
     list_row_count: Option<u64>,
     probes: Vec<centroid::Probe>,
     metrics: VectorMetricCheck,
+    metric_file: String,
     post_filter: Option<VectorIndexPostFilter>,
 }
 
@@ -964,13 +994,13 @@ async fn evaluate_batch_vector_search_with_executor(
     scalar_prefilter_ranges: &[RowRange],
     max_sim: bool,
 ) -> crate::Result<Vec<ScoredRowIds>> {
+    let row_range = evaluation.row_range;
     let timing_enabled = vector_search_timing_enabled();
     let total_start = timing_enabled.then(Instant::now);
     if vector_searches.is_empty() {
         return Ok(Vec::new());
     }
 
-    let table_path = evaluation.table_path.trim_end_matches('/');
     let core_options = CoreOptions::new(evaluation.table_options);
     let field_name = &vector_searches[0].field_name;
     if vector_searches
@@ -1024,10 +1054,12 @@ async fn evaluate_batch_vector_search_with_executor(
         .filter(|e| {
             e.kind == FileKind::Add
                 && is_vindex_index_type(&e.index_file.index_type)
-                && e.index_file
-                    .global_index_meta
-                    .as_ref()
-                    .is_some_and(|m| m.index_field_id == field_id)
+                && e.index_file.global_index_meta.as_ref().is_some_and(|m| {
+                    m.index_field_id == field_id
+                        && row_range.is_none_or(|r| {
+                            r.overlaps_inclusive(m.row_range_start, m.row_range_end)
+                        })
+                })
         })
         .collect();
 
@@ -1243,7 +1275,7 @@ async fn evaluate_batch_vector_search_with_executor(
         ));
     }
     let metric_check = VectorMetricCheck {
-        persisted: Arc::new(std::sync::Mutex::new(None)),
+        state: Default::default(),
         requested: list_scoring
             .map(|_| RawVectorMetric::Cosine)
             .or(requested_metric),
@@ -1347,6 +1379,28 @@ async fn evaluate_batch_vector_search_with_executor(
                             .map(&restrict_to_live)
                             .or_else(|| live_rows.clone()),
                     };
+                    // Work in local index coordinates. A range covering the whole shard
+                    // needs no bitmap, even when its upper bound is i64::MAX.
+                    let local = if let Some(range) = row_range
+                        .filter(|r| r.from() > meta.row_range_start || r.to() < meta.row_range_end)
+                    {
+                        let from =
+                            (range.from().max(meta.row_range_start) - meta.row_range_start) as u64;
+                        let to = (range.to().min(meta.row_range_end) - meta.row_range_start) as u64;
+                        let scoped = if let Some(local) = local {
+                            let mut bitmap = (*local).clone();
+                            bitmap.remove_range(..from);
+                            bitmap.remove_range(to + 1..);
+                            bitmap
+                        } else {
+                            let mut bitmap = RoaringTreemap::new();
+                            bitmap.insert_range(from..=to);
+                            bitmap
+                        };
+                        Some(Arc::new(scoped))
+                    } else {
+                        local
+                    };
                     if let Some(local) = local {
                         search.set_shared_include_row_ids(local);
                     }
@@ -1371,51 +1425,51 @@ async fn evaluate_batch_vector_search_with_executor(
             })?;
             let mut results = Vec::new();
             loop {
-                let tasks = works
-                    .by_ref()
-                    .take(SEARCH_TASK_WINDOW)
-                    .map(|work| {
-                        let work = work?;
-                        let work = VectorIndexTask {
-                            entry: work.entry,
-                            centroid_files: work.centroid_files,
-                            bitmap: work.bitmap,
-                            queries: TaskVectorQueries::capture(&work.queries)?,
-                            resolved: work.resolved,
-                            filter: work.filter,
-                            top_ks: work.top_ks,
-                        };
-                        SearchTask::new(
-                            table,
-                            // Older workers must reject this work instead of
-                            // ignoring an unfamiliar predicate payload.
-                            if work.bitmap.is_some() {
-                                "vector-index-centroid-bitmap"
-                            } else if !work.centroid_files.is_empty() {
-                                "vector-index-centroid"
-                            } else if list_scoring.is_some() {
-                                "vector-index-multivector"
-                            } else if work.filter.is_some() {
-                                "vector-index-filtered"
-                            } else {
-                                "vector-index"
-                            },
-                            serde_json::to_value(work).map_err(|error| {
-                                crate::table::search_task::invalid(error.to_string())
-                            })?,
-                        )
-                    })
-                    .collect::<crate::Result<Vec<_>>>()?;
+                let mut tasks = Vec::new();
+                let mut metric_files = Vec::new();
+                for work in works.by_ref().take(SEARCH_TASK_WINDOW) {
+                    let work = work?;
+                    metric_files
+                        .push(VectorMetricCheck::file_key(&work.entry.index_file).to_owned());
+                    let work = VectorIndexTask {
+                        entry: work.entry,
+                        centroid_files: work.centroid_files,
+                        bitmap: work.bitmap,
+                        queries: TaskVectorQueries::capture(&work.queries)?,
+                        resolved: work.resolved,
+                        filter: work.filter,
+                        top_ks: work.top_ks,
+                    };
+                    tasks.push(SearchTask::new(
+                        table,
+                        // Older workers must reject this work instead of
+                        // ignoring an unfamiliar predicate payload.
+                        if work.bitmap.is_some() {
+                            "vector-index-centroid-bitmap"
+                        } else if !work.centroid_files.is_empty() {
+                            "vector-index-centroid"
+                        } else if list_scoring.is_some() {
+                            "vector-index-multivector"
+                        } else if work.filter.is_some() {
+                            "vector-index-filtered"
+                        } else {
+                            "vector-index"
+                        },
+                        serde_json::to_value(work).map_err(|error| {
+                            crate::table::search_task::invalid(error.to_string())
+                        })?,
+                    )?);
+                }
                 if tasks.is_empty() {
                     break;
                 }
-                for value in execute_tasks(executor, tasks).await? {
+                for (file, value) in metric_files
+                    .iter()
+                    .zip(execute_tasks(executor, tasks).await?)
+                {
                     let result: VectorTaskScores = serde_json::from_value(value)
                         .map_err(|error| crate::table::search_task::invalid(error.to_string()))?;
-                    if let Some(metric) = result.metric {
-                        metric_check.check(metric)?;
-                    }
-                    let rows = result.restore()?;
+                    let rows = result.restore_index_scores(file, &metric_check, vector_searches)?;
                     if rows.len() != vector_searches.len() {
                         return Err(crate::table::search_task::invalid(
                             "Vector index task returned wrong query count",
@@ -1553,6 +1607,12 @@ async fn evaluate_batch_vector_search_with_executor(
             }
             ranges
         };
+        if let Some(range) = row_range {
+            raw_ranges = raw_ranges
+                .iter()
+                .filter_map(|r| r.intersect_inclusive(range.from(), range.to()))
+                .collect();
+        }
         raw_ranges = merge_row_ranges(raw_ranges);
         if !scalar_prefilter_ranges.is_empty() && !bitmap_ranges.is_empty() {
             let covered = intersect_sorted_ranges(scalar_prefilter_ranges, &bitmap_ranges);
@@ -1568,18 +1628,16 @@ async fn evaluate_batch_vector_search_with_executor(
                 RawVectorMetric::Cosine
             } else {
                 resolve_raw_vector_metric_resolved(
-                    evaluation.file_io,
-                    table_path,
-                    evaluation.table_options,
+                    evaluation,
                     &configuration,
                     index_entries,
                     field_id,
                     field_name,
+                    &metric_check,
                 )
                 .await?
             };
             let metric_resolve = metric_start.map_or(Duration::ZERO, |start| start.elapsed());
-            metric_check.check(metric)?;
             let (raw_results, raw_timing) = read_raw_vector_scores(
                 table,
                 vector_searches,
@@ -1948,16 +2006,14 @@ async fn maybe_rerank_indexed_batch_results(
     let metric_start = timing_enabled.then(Instant::now);
     let field_name = &vector_searches[0].field_name;
     let metric = resolve_raw_vector_metric_resolved(
-        evaluation.file_io,
-        evaluation.table_path.trim_end_matches('/'),
-        evaluation.table_options,
+        evaluation,
         configuration,
         index_entries,
         field_id,
         field_name,
+        metric_check,
     )
     .await?;
-    metric_check.check(metric)?;
     let metric_resolve = metric_start.map_or(Duration::ZERO, |start| start.elapsed());
 
     let (results, raw_timing) = read_raw_batch_vector_search_with_executor(
@@ -2214,6 +2270,14 @@ enum RawVectorMetric {
 }
 
 impl RawVectorMetric {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::L2 => "l2",
+            Self::Cosine => "cosine",
+            Self::InnerProduct => "inner_product",
+        }
+    }
+
     fn parse(value: &str) -> crate::Result<Self> {
         Self::parse_normalized(&normalize_metric(value)).ok_or_else(|| crate::Error::DataInvalid {
             message: format!("Unknown vector search metric: {value}"),
@@ -2270,68 +2334,101 @@ async fn resolve_raw_vector_metric(
         persisted_type.or(source_index_type),
         false,
     )?;
-    resolve_raw_vector_metric_resolved(
+    let check = VectorMetricCheck {
+        state: Default::default(),
+        requested: resolved_vector_metric_override(
+            &configuration.query_options,
+            field_name,
+            configuration.resolved.index_type.as_deref(),
+        )?,
+    };
+    let evaluation = VectorSearchEvaluation {
+        table: None,
         file_io,
         table_path,
         table_options,
+        schema_fields: &[],
+        next_row_id: None,
+        filter: None,
+        row_range: None,
+    };
+    resolve_raw_vector_metric_resolved(
+        evaluation,
         &configuration,
         index_entries,
         field_id,
         field_name,
+        &check,
     )
     .await
 }
 
 async fn resolve_raw_vector_metric_resolved(
-    file_io: &FileIO,
-    table_path: &str,
-    table_options: &HashMap<String, String>,
+    evaluation: VectorSearchEvaluation<'_>,
     configuration: &super::vector_search_common::VectorSearchOptions,
     index_entries: &[IndexManifestEntry],
     field_id: i32,
     field_name: &str,
+    check: &VectorMetricCheck,
 ) -> crate::Result<RawVectorMetric> {
-    let index_type = configuration.resolved.index_type.as_deref();
-    let check = VectorMetricCheck {
-        persisted: Arc::new(std::sync::Mutex::new(None)),
-        requested: resolved_vector_metric_override(
-            &configuration.query_options,
-            field_name,
-            index_type,
-        )?,
+    let unchecked = {
+        let state = check.lock_state()?;
+        if let Some(metric) = state.resolved {
+            return Ok(metric);
+        }
+        // Filtered ANN work can skip shards whose metric must still agree.
+        index_entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == FileKind::Add
+                    && is_vindex_index_type(&entry.index_file.index_type)
+                    && entry
+                        .index_file
+                        .global_index_meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.index_field_id == field_id)
+                    && !state
+                        .validated_files
+                        .contains(VectorMetricCheck::file_key(&entry.index_file))
+            })
+            .collect::<Vec<_>>()
     };
-    let mut persisted = None;
-    for entry in index_entries {
-        if entry.kind != FileKind::Add
-            || entry
-                .index_file
-                .global_index_meta
-                .as_ref()
-                .is_none_or(|meta| meta.index_field_id != field_id)
-        {
-            continue;
+    if !unchecked.is_empty() {
+        let options = CoreOptions::new(evaluation.table_options);
+        let concurrency = options
+            .global_index_thread_num()?
+            .min(options.global_index_vindex_read_thread_num()?);
+        let table_path = evaluation.table_path.trim_end_matches('/');
+        for batch in unchecked.chunks(concurrency) {
+            let mut reads = Vec::with_capacity(batch.len());
+            for entry in batch {
+                reads.push(read_index_vector_metric(
+                    evaluation.file_io,
+                    table_path,
+                    entry,
+                ));
+            }
+            for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
+                if let Some(metric) = metric {
+                    check.check(
+                        VectorMetricCheck::file_key(&entry.index_file),
+                        RawVectorMetric::from_vindex(metric),
+                    )?;
+                }
+            }
         }
-        if let Some(metric) = read_index_vector_metric(file_io, table_path, entry).await? {
-            let metric = RawVectorMetric::from_vindex(metric);
-            check.check(metric)?;
-            persisted = Some(metric);
-        }
     }
-    if let Some(metric) = persisted {
-        return Ok(metric);
-    }
-    if let Some(metric) = check.requested {
-        return Ok(metric);
-    }
-    if index_type.is_some() {
-        return RawVectorMetric::parse(&configuration.resolved.metric);
-    }
-    let table_metric = resolved_vector_metric_override(table_options, field_name, None)?;
-    if let Some(metric) = table_metric {
-        return Ok(metric);
-    }
-    // Preserve the historical untyped raw-search default.
-    Ok(RawVectorMetric::L2)
+    let mut state = check.lock_state()?;
+    let metric = if let Some(metric) = state.persisted.or(check.requested) {
+        metric
+    } else if configuration.resolved.index_type.is_some() {
+        RawVectorMetric::parse(&configuration.resolved.metric)?
+    } else {
+        resolved_vector_metric_override(evaluation.table_options, field_name, None)?
+            .unwrap_or(RawVectorMetric::L2)
+    };
+    state.resolved = Some(metric);
+    Ok(metric)
 }
 
 fn resolved_vector_metric_override(
@@ -2512,6 +2609,9 @@ async fn read_raw_vector_scores(
     let result_count = list_scoring.map_or(vector_searches.len(), |mode| {
         mode.result_count(vector_searches.len())
     });
+    for search in vector_searches {
+        search.ensure_distance_metric(metric.as_str())?;
+    }
     let timing_enabled = vector_search_timing_enabled();
     let total_start = timing_enabled.then(Instant::now);
     if vector_searches.is_empty() {
@@ -3606,6 +3706,8 @@ struct TaskVectorSearch {
     limit: usize,
     field: String,
     options: HashMap<String, String>,
+    #[serde(default)]
+    expected_distance_metric: Option<String>,
     include: Option<usize>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -3642,6 +3744,7 @@ impl TaskVectorQueries {
                     limit: search.limit,
                     field: search.field_name.clone(),
                     options: search.options.clone(),
+                    expected_distance_metric: search.expected_distance_metric.clone(),
                     include,
                 })
             })
@@ -3672,6 +3775,7 @@ impl TaskVectorQueries {
                     query.field.clone(),
                 )?
                 .with_options(query.options.clone());
+                search.expected_distance_metric = query.expected_distance_metric.clone();
                 if let Some(index) = query.include {
                     let shared = filters.get(index).ok_or_else(|| {
                         crate::table::search_task::invalid(
@@ -3741,6 +3845,29 @@ impl VectorTaskScores {
                 .collect(),
         }
     }
+    fn restore_index_scores(
+        self,
+        file: &str,
+        metrics: &VectorMetricCheck,
+        searches: &[VectorSearch],
+    ) -> crate::Result<Vec<ScoredRowIds>> {
+        if let Some(metric) = self.metric {
+            for search in searches {
+                search.ensure_distance_metric(metric.as_str())?;
+            }
+            metrics.check(file, metric)?;
+        } else if searches
+            .iter()
+            .any(|search| search.expected_distance_metric.is_some())
+            && self.results.iter().any(|result| !result.row_ids.is_empty())
+        {
+            return Err(crate::table::search_task::invalid(
+                "Cannot validate scored index results without a persisted metric",
+            ));
+        }
+        self.restore()
+    }
+
     fn restore(self) -> crate::Result<Vec<ScoredRowIds>> {
         self.results
             .into_iter()
@@ -3789,7 +3916,7 @@ pub(super) async fn execute_search_task(
                 ));
             }
             let metric_check = VectorMetricCheck {
-                persisted: Arc::new(std::sync::Mutex::new(None)),
+                state: Default::default(),
                 requested: None,
             };
             let evaluation = VectorSearchEvaluation {
@@ -3800,6 +3927,7 @@ pub(super) async fn execute_search_task(
                 schema_fields: table.schema().fields(),
                 next_row_id: None,
                 filter: None,
+                row_range: None,
             };
             let core = CoreOptions::new(table.schema().options());
             let (parallelism, range_concurrency) =
@@ -3820,10 +3948,7 @@ pub(super) async fn execute_search_task(
                 parallelism,
             )
             .await?;
-            let metric = *metric_check
-                .persisted
-                .lock()
-                .map_err(|_| crate::table::search_task::invalid("Vector metric lock poisoned"))?;
+            let metric = metric_check.lock_state()?.persisted;
             VectorTaskScores::capture(results, metric)
         }
         "vector-rows" | "vector-list-rows" => {

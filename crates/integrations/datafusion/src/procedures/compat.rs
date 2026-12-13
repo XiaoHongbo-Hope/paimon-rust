@@ -41,6 +41,7 @@ use serde_json::Value;
 use super::{
     parse_key_value_options, parse_partition_specs, require_arg, resolve_rollback_target,
     resolve_table_identifier, rollback_table, rollback_to_snapshot, to_datafusion_error,
+    PartitionValueSyntax,
 };
 use crate::full_text_search::FullTextSearchFunction;
 use crate::sql_context::ok_result;
@@ -136,16 +137,7 @@ async fn rollback_rest_tag(
     previous: i64,
 ) -> DFResult<i64> {
     let expected = resolve_rollback_target(table, tag).await?;
-    let apply = |instant: Instant| async move {
-        rest.api()
-            .rollback_to(
-                rest.identifier(),
-                &instant,
-                Some(previous),
-                Some(rest.uuid()),
-            )
-            .await
-    };
+    let apply = |instant: Instant| async move { rest.rollback_to(&instant, Some(previous)).await };
     match apply(Instant::snapshot(expected.id())).await {
         Ok(()) => return Ok(expected.id()),
         Err(paimon::Error::RestApi {
@@ -207,11 +199,15 @@ pub(super) async fn drop_partition(
     let table = crate::table_loader::get_paimon_table(catalog, &identifier).await?;
     // Preserve literal whitespace so dropping a partition cannot target its trimmed value.
     let specs = match named_partitions {
-        Some(specs) => parse_partition_specs(&table, specs.split(';'), true),
+        Some(specs) => parse_partition_specs(
+            &table,
+            specs.split(';'),
+            PartitionValueSyntax::PreserveWhitespace,
+        ),
         None => parse_partition_specs(
             &table,
             positional_partitions.iter().map(String::as_str),
-            true,
+            PartitionValueSyntax::PreserveWhitespace,
         ),
     }?
     .into_iter()
@@ -325,7 +321,7 @@ pub(super) async fn create_function(
         .create_function(&function, false)
         .await
         .map_err(to_datafusion_error)?;
-    function_result(ctx)
+    boolean_success(ctx, false)
 }
 
 fn parse_function_parameters(json: &str, name: &str) -> DFResult<Vec<DataField>> {
@@ -406,14 +402,14 @@ pub(super) async fn drop_function(
         .drop_function(&identifier, false)
         .await
         .map_err(to_datafusion_error)?;
-    function_result(ctx)
+    boolean_success(ctx, false)
 }
 
-fn function_result(ctx: &SessionContext) -> DFResult<DataFrame> {
+pub(super) fn boolean_success(ctx: &SessionContext, nullable: bool) -> DFResult<DataFrame> {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "result",
         DataType::Boolean,
-        false,
+        nullable,
     )]));
     ctx.read_batch(RecordBatch::try_new(
         schema,

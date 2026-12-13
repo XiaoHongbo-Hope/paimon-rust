@@ -39,6 +39,7 @@
 //! - `SHOW PARTITIONS db.t [PARTITION (...)]`
 //! - `MSCK REPAIR TABLE db.t [{ADD|DROP|SYNC} PARTITIONS]`
 //! - `CREATE VIEW [IF NOT EXISTS] view [(col, ...)] AS query`
+//! - `CREATE MATERIALIZED VIEW [IF NOT EXISTS] view AS query`
 //! - `DROP VIEW [IF EXISTS] view`
 //! - `CREATE FUNCTION name(args) RETURNS type [LANGUAGE SQL] RETURN expression`
 //! - `DROP FUNCTION [IF EXISTS] name`
@@ -46,6 +47,7 @@
 //! - `TRUNCATE TABLE db.t PARTITION (col = val, ...)`
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -55,27 +57,35 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::catalog::{
+    CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+    MemorySchemaProvider, SchemaProvider,
+};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{plan_datafusion_err, DFSchema, ScalarValue, TableReference};
-use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::common::{plan_datafusion_err, Column, DFSchema, ScalarValue, TableReference};
+use datafusion::datasource::{empty::EmptyTable, source_as_provider, MemTable, TableProvider};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionState;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::{ColumnarValue, Expr as LogicalExpr, LogicalPlan, Volatility};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, Volatility,
+};
 use datafusion::prelude::{DataFrame, SessionContext};
+use datafusion::sql::parser::Statement as DataFusionStatement;
 use datafusion::sql::planner::{object_name_to_table_reference, IdentNormalizer};
 use datafusion::sql::sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, BinaryLength, CharacterLength, ColumnDef,
     ColumnOption, CommentDef, CommentObject, CreateFunction, CreateFunctionBody, CreateTable,
-    CreateTableOptions, CreateView, DataType as SqlDataType, Delete, Expr as SqlExpr,
-    ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert, Merge,
-    ObjectName, ObjectType, RenameTableNameKind, Reset, ResetStatement, Set, SetExpr,
-    ShowCreateObject, SqlOption, Statement, TableFactor, TableObject, Truncate, Update, Use,
-    Value as SqlValue,
+    CreateTableOptions, CreateView, DataType as SqlDataType, Delete, ExcludeSelectItem,
+    Expr as SqlExpr, ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert,
+    Merge, ObjectName, ObjectNamePart, ObjectType, OnInsert, Query, RenameTableNameKind, Reset,
+    ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor,
+    TableObject, Truncate, Update, Use, Value as SqlValue, Visit, Visitor,
+    WildcardAdditionalOptions,
 };
-use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::dialect::{GenericDialect, HiveDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
@@ -86,10 +96,11 @@ use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
     CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
     DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType, MapType as PaimonMapType,
-    RowType as PaimonRowType, SchemaChange, SmallIntType, TimestampType, TinyIntType,
-    VarBinaryType, VarCharType, VariantType,
+    MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType,
+    TinyIntType, VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
 };
 
+use crate::catalog::{PaimonCatalogProvider, PaimonSchemaProvider};
 use crate::error::to_datafusion_error;
 use crate::table::PaimonTableProvider;
 use crate::{BlobReaderRegistry, DynamicOptions};
@@ -178,7 +189,7 @@ impl SQLContextBuilder {
         if let Some(runtime_env) = self.runtime_env {
             state_builder = state_builder.with_runtime_env(runtime_env);
         }
-        // EXTRACT and SUBSTRING bypass the registry; apply the same adapters to their syntax.
+        // Apply Paimon adapters to syntax that bypasses the function registry.
         state_builder
             .expr_planners()
             .get_or_insert_with(Vec::new)
@@ -189,8 +200,11 @@ impl SQLContextBuilder {
         ctx.register_udf(datafusion::logical_expr::ScalarUDF::from(
             crate::geospatial::BBoxIntersects::default(),
         ));
+        crate::geospatial::functions::register(&ctx);
         crate::compat_functions::register_compat_functions(&ctx);
+        crate::datetime_compat::register(&ctx);
         crate::binary_cast::register(&ctx);
+        crate::aes_functions::register(&ctx);
         crate::lateral_views::register(&ctx);
         crate::scalar_compat::register(&ctx);
         crate::scalar_extra::register(&ctx);
@@ -499,7 +513,7 @@ impl SQLContext {
         };
         if contains_time_travel_keyword(&rewritten_sql) {
             // Time-travel queries are not DDL; skip our own parsing and handle directly.
-            return self.handle_time_travel_query(&rewritten_sql, options).await;
+            return Box::pin(self.handle_time_travel_query(&rewritten_sql, options)).await;
         }
         if let Some(show_partitions) =
             crate::format_partition_ddl::parse_show_partitions(&rewritten_sql)?
@@ -527,20 +541,50 @@ impl SQLContext {
         }
 
         let rewritten;
-        let stored_definition = matches!(&statements[0], Statement::CreateView(view) if view.temporary || self.is_paimon_catalog_ref(&TableReference::from(view.name.to_string().as_str())))
+        let stored_definition = matches!(&statements[0], Statement::CreateView(view) if view.materialized || view.temporary || self.is_paimon_catalog_ref(&TableReference::from(view.name.to_string().as_str())))
             || matches!(&statements[0], Statement::CreateFunction(_));
+        let expands_functions = matches!(
+            statements[0],
+            Statement::Query(_) | Statement::Explain { .. }
+        );
         let changed = !stored_definition && {
             let binary_changed = crate::binary_cast::rewrite(&mut statements[0])?;
             let regex_changed = crate::regex_operators::rewrite(&mut statements[0]);
             let lateral_changed = crate::lateral_views::rewrite(&mut statements[0])?;
-            let compat_changed =
-                crate::expression_compat::rewrite(&mut statements[0], &self.ctx.state())?;
             let state = self.ctx.state();
+            let compat_changed = if expands_functions {
+                let namespace = &state.config_options().catalog;
+                let catalog = self
+                    .catalogs
+                    .get(&namespace.default_catalog)
+                    .map(Arc::as_ref);
+                let projection_explode =
+                    crate::expression_compat::has_projection_explode(&statements[0])
+                        && crate::sql_function::can_use_fallback(
+                            &state,
+                            catalog,
+                            &namespace.default_schema,
+                            "explode",
+                        )
+                        .await?;
+                crate::expression_compat::rewrite_with_array_fallbacks(
+                    &mut statements[0],
+                    &state,
+                    crate::expression_compat::ArrayFallbacks {
+                        projection_explode,
+                        cosine_similarity: false,
+                        // A catalog scalar named unnest resolves during expansion.
+                        defer_generator_validation: true,
+                    },
+                    // A catalog function may expand to a constant time zone.
+                    false,
+                )?
+            } else {
+                crate::expression_compat::rewrite(&mut statements[0], &state)?
+            };
             // Queries and temporary view bodies resolve after SQL function expansion below.
-            let max_pt_changed = if matches!(
-                statements[0],
-                Statement::Query(_) | Statement::Explain { .. }
-            ) || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
+            let max_pt_changed = if expands_functions
+                || matches!(&statements[0], Statement::CreateView(view) if view.temporary)
             {
                 false
             } else {
@@ -707,8 +751,23 @@ impl SQLContext {
                 if insert.overwrite
                     && insert.partitioned.as_ref().is_some_and(|p| !p.is_empty()) =>
             {
-                self.handle_insert_overwrite_partition(insert, enable_ident_normalization, options)
-                    .await
+                Box::pin(self.handle_insert_overwrite_partition(
+                    insert,
+                    enable_ident_normalization,
+                    options,
+                ))
+                .await
+            }
+            statement @ (Statement::Insert(_) | Statement::Prepare { .. })
+                if statement_insert(statement).is_some_and(sparse_insert_needs_planning) =>
+            {
+                Box::pin(self.insert_with_columns(
+                    sql,
+                    statement,
+                    enable_ident_normalization,
+                    options,
+                ))
+                .await
             }
             Statement::Set(Set::SingleAssignment {
                 variable, values, ..
@@ -756,6 +815,9 @@ impl SQLContext {
                     enable_ident_normalization,
                 )
                 .await
+            }
+            Statement::CreateView(view) if view.materialized => {
+                Box::pin(self.handle_create_materialized_view(view)).await
             }
             Statement::CreateView(create_view) => {
                 if create_view.temporary {
@@ -962,10 +1024,80 @@ impl SQLContext {
                     &current_database,
                 )
                 .await?;
-                crate::read_files::sql(&self.ctx, &expanded.to_string(), options).await
+                let sql = expanded.to_string();
+                if statement_insert(&expanded).is_some_and(sparse_insert_needs_planning) {
+                    return Box::pin(self.insert_with_columns(
+                        &sql,
+                        &expanded,
+                        enable_ident_normalization,
+                        options,
+                    ))
+                    .await;
+                }
+                if let Statement::Query(query) = &expanded {
+                    if let Some(plan) =
+                        Box::pin(plan_single_table_wildcard(&self.ctx, query, &sql)).await?
+                    {
+                        options.verify_plan(&plan)?;
+                        return self.ctx.execute_logical_plan(plan).await;
+                    }
+                }
+                crate::read_files::sql(&self.ctx, &sql, options).await
             }
             _ => crate::read_files::sql(&self.ctx, sql, options).await,
         }
+    }
+
+    async fn insert_with_columns(
+        &self,
+        sql: &str,
+        statement: &Statement,
+        enable_ident_normalization: bool,
+        options: SQLOptions,
+    ) -> DFResult<DataFrame> {
+        let insert = statement_insert(statement).expect("caller resolved an INSERT statement");
+        let rewrite = insert.partitioned.is_some() || insert_has_default(insert);
+        let mut rewritten = None;
+        if rewrite {
+            let mut sparse = false;
+            if let TableObject::TableName(name) = &insert.table {
+                let name =
+                    object_name_to_table_reference(name.clone(), enable_ident_normalization)?;
+                let provider = self.ctx.table_provider(name).await?;
+                if let Some(provider) = provider.downcast_ref::<PaimonTableProvider>() {
+                    let schema = provider.table().schema();
+                    sparse = is_sparse_insert_table(schema);
+                    if sparse {
+                        rewritten = Some(rewrite_sparse_insert(
+                            insert,
+                            schema,
+                            enable_ident_normalization,
+                            &self.ctx.state(),
+                        )?);
+                    }
+                }
+            }
+            if !sparse {
+                return crate::read_files::sql(&self.ctx, sql, options).await;
+            }
+        }
+        let columns = &rewritten.as_ref().unwrap_or(insert).columns;
+        let rewritten_sql = rewritten.as_ref().map(|insert| {
+            let mut statement = statement.clone();
+            match &mut statement {
+                Statement::Insert(target) => *target = insert.clone(),
+                Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
+                    **statement = Statement::Insert(insert.clone());
+                }
+                _ => unreachable!("caller resolved an INSERT statement"),
+            }
+            statement.to_string()
+        });
+        let sql = rewritten_sql.as_deref().unwrap_or(sql);
+        crate::read_files::sql_with_plan(&self.ctx, sql, options, |plan| {
+            project_sparse_insert(plan, columns, enable_ident_normalization)
+        })
+        .await
     }
 
     /// Rewrite time-travel references to temporary snapshot providers.
@@ -1048,6 +1180,27 @@ impl SQLContext {
             .catalog
             .default_schema
             .clone();
+        if let Ok((mut statements, _)) = parse_sql_statements(&rewritten_sql) {
+            if statements.len() == 1
+                && statement_insert(&statements[0]).is_some_and(sparse_insert_needs_planning)
+            {
+                let statement = crate::sql_function::expand_statement(
+                    &self.ctx.state(),
+                    statements.remove(0),
+                    &self.catalogs,
+                    &current_catalog,
+                    &current_database,
+                )
+                .await?;
+                return Box::pin(self.insert_with_columns(
+                    &statement.to_string(),
+                    &statement,
+                    self.ctx.enable_ident_normalization(),
+                    sql_options,
+                ))
+                .await;
+            }
+        }
         let expanded = crate::sql_function::expand_sql(
             &self.ctx.state(),
             &rewritten_sql,
@@ -1136,7 +1289,12 @@ impl SQLContext {
         let table = table
             .copy_with_time_travel(options)
             .await
-            .map_err(to_datafusion_error)?;
+            .map_err(|error| {
+                to_datafusion_error(error).context(format!(
+                    "Resolving time travel for {catalog_name}.{}",
+                    identifier.full_name()
+                ))
+            })?;
         if let Some(system_name) = system_name {
             crate::system_tables::provider_for_table(
                 Arc::clone(catalog),
@@ -1269,7 +1427,15 @@ impl SQLContext {
         {
             builder = builder.comment(Some(comment.clone()));
         }
-        let table_options = extract_options(&ct.table_options)?;
+        let table_options: HashMap<_, _> =
+            extract_options(&ct.table_options)?.into_iter().collect();
+        let core_options = CoreOptions::new(&table_options);
+        let sparse = matches!(
+            core_options.table_type(),
+            Ok(TableType::Table | TableType::MaterializedTable)
+        ) && core_options
+            .merge_engine()
+            .is_ok_and(|engine| engine == MergeEngine::SparseUpdate);
         let column_names: Vec<String> = ct
             .columns
             .iter()
@@ -1280,7 +1446,16 @@ impl SQLContext {
         for (col, column_name) in ct.columns.iter().zip(&column_names) {
             let paimon_type = column_def_to_paimon_type(col)?;
             let comment = column_def_comment(col);
-            builder = builder.column_with_description(column_name.clone(), paimon_type, comment);
+            let default = if sparse {
+                sparse_column_default(col)?
+            } else {
+                None
+            };
+            builder = builder.field(
+                PaimonDataField::new(0, column_name.clone(), paimon_type)
+                    .with_description(comment)
+                    .with_default_value(default),
+            );
         }
 
         builder = builder.primary_key(extract_primary_keys(ct, enable_ident_normalization)?);
@@ -1329,8 +1504,7 @@ impl SQLContext {
                 .columns
                 .iter()
                 .map(|col| {
-                    let paimon_type =
-                        sql_data_type_to_paimon_type(&col.data_type, column_def_nullable(col))?;
+                    let paimon_type = column_def_to_paimon_type(col)?;
                     paimon::arrow::paimon_type_to_arrow_field(&col.name.value, &paimon_type)
                         .map_err(to_datafusion_error)
                 })
@@ -2122,6 +2296,30 @@ impl SQLContext {
         enable_ident_normalization: bool,
         sql_options: SQLOptions,
     ) -> DFResult<DataFrame> {
+        if insert.returning.is_some() {
+            return Err(DataFusionError::NotImplemented(
+                "RETURNING is not supported in INSERT OVERWRITE PARTITION".into(),
+            ));
+        }
+        if insert.output.is_some() {
+            return Err(DataFusionError::NotImplemented(
+                "OUTPUT is not supported in INSERT OVERWRITE PARTITION".into(),
+            ));
+        }
+        let conflict_clause = match &insert.on {
+            Some(OnInsert::OnConflict(_)) => Some("ON CONFLICT"),
+            Some(OnInsert::DuplicateKeyUpdate(_)) => Some("ON DUPLICATE KEY UPDATE"),
+            Some(_) => Some("The conflict clause"),
+            None if insert.ignore => Some("IGNORE"),
+            None if insert.or.is_some() => Some("An OR conflict clause"),
+            None if insert.replace_into => Some("REPLACE"),
+            None => None,
+        };
+        if let Some(clause) = conflict_clause {
+            return Err(DataFusionError::NotImplemented(format!(
+                "{clause} is not supported in INSERT OVERWRITE PARTITION"
+            )));
+        }
         self.ensure_no_time_travel_for_write("INSERT OVERWRITE")?;
         let table_name = match &insert.table {
             TableObject::TableName(name) => name.clone(),
@@ -2340,17 +2538,188 @@ impl SQLContext {
         ok_result(&self.ctx)
     }
 
+    async fn handle_create_materialized_view(&self, view: &CreateView) -> DFResult<DataFrame> {
+        validate_persistent_create_view(view)?;
+        if view.temporary || !view.columns.is_empty() {
+            return Err(DataFusionError::Plan(
+                "CREATE MATERIALIZED VIEW supports only [IF NOT EXISTS] name AS query".into(),
+            ));
+        }
+
+        let normalize = self.ctx.enable_ident_normalization();
+        let target = object_name_to_table_reference(view.name.clone(), normalize)?;
+        let (catalog, catalog_name, identifier) = self.resolve_table_name_from_ref(&target)?;
+        let name = identifier
+            .parsed_object_name()
+            .map_err(to_datafusion_error)?;
+        if name.branch().is_some() || name.system_table().is_some() {
+            return Err(DataFusionError::Plan(
+                "A materialized view name cannot include a branch or system table suffix".into(),
+            ));
+        }
+        let target_exists = match catalog.load_table(&identifier).await {
+            Ok(_) => true,
+            Err(paimon::Error::TableNotExist { .. }) => match catalog.get_view(&identifier).await {
+                Ok(_) => true,
+                Err(paimon::Error::ViewNotExist { .. } | paimon::Error::Unsupported { .. }) => {
+                    false
+                }
+                Err(error) => return Err(to_datafusion_error(error)),
+            },
+            Err(error) => return Err(to_datafusion_error(error)),
+        };
+        if target_exists {
+            if view.if_not_exists {
+                return ok_result(&self.ctx);
+            }
+            return Err(to_datafusion_error(paimon::Error::TableAlreadyExist {
+                full_name: identifier.full_name(),
+            }));
+        }
+
+        let definition = view.query.to_string();
+        let tokens = Tokenizer::new(&GenericDialect {}, &definition)
+            .tokenize()
+            .map_err(|error| {
+                DataFusionError::Plan(format!("Invalid materialized view definition: {error}"))
+            })?;
+        // Validate the stored SQL because Spark parses it again with its own quoting rules.
+        if tokens
+            .iter()
+            .any(|token| matches!(token, Token::Word(word) if word.quote_style == Some('"')))
+        {
+            return Err(DataFusionError::Plan(
+                "Use backticks for quoted identifiers in materialized view definitions. \
+                 Spark can interpret double quotes as string literals."
+                    .into(),
+            ));
+        }
+
+        let mut state = self.ctx.state();
+        let namespace = &mut state.config_mut().options_mut().catalog;
+        namespace.default_catalog = catalog_name.clone();
+        namespace.default_schema = identifier.database().to_string();
+        state.register_catalog_list(
+            self.materialized_view_planning_catalogs(
+                &view.query,
+                &catalog_name,
+                identifier.database(),
+            )
+            .await?,
+        );
+        let mut query = Statement::Query(view.query.clone());
+        crate::binary_cast::rewrite(&mut query)?;
+        crate::regex_operators::rewrite(&mut query);
+        crate::lateral_views::rewrite(&mut query)?;
+        crate::expression_compat::rewrite(&mut query, &state)?;
+        let plan = state
+            .statement_to_plan(DataFusionStatement::Statement(Box::new(query)))
+            .await?;
+
+        let mut schema = paimon::spec::Schema::builder()
+            .option("type", TableType::MaterializedTable.as_str())
+            .option("bucket", "-1")
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.enabled", "true")
+            .option("deletion-vectors.enabled", "true")
+            .option("file.format", "parquet")
+            .option("materialized-table.definition-query", definition);
+        for field in plan.schema().as_arrow().fields() {
+            if field.name().eq_ignore_ascii_case("source_row_id") {
+                return Err(DataFusionError::Plan(
+                    "source_row_id is reserved for materialized view refreshes".into(),
+                ));
+            }
+            let data_type =
+                paimon::arrow::arrow_field_to_paimon_type(field).map_err(to_datafusion_error)?;
+            schema = schema.column(field.name().clone(), data_type);
+        }
+        catalog
+            .create_table(
+                &identifier,
+                schema.build().map_err(to_datafusion_error)?,
+                view.if_not_exists,
+            )
+            .await
+            .map_err(to_datafusion_error)?;
+        ok_result(&self.ctx)
+    }
+
+    async fn materialized_view_planning_catalogs(
+        &self,
+        query: &Query,
+        catalog: &str,
+        database: &str,
+    ) -> DFResult<Arc<MemoryCatalogProviderList>> {
+        let normalize = self.ctx.enable_ident_normalization();
+        let mut references = HashSet::new();
+        crate::sql_function::visit_view_table_dependencies(query, normalize, &mut |name| {
+            let table = object_name_to_table_reference(name.clone(), normalize)?;
+            references.insert(table.resolve(catalog, database));
+            Ok(())
+        })?;
+        if references.is_empty() {
+            return Err(DataFusionError::Plan(
+                "A materialized view requires a Paimon append source table".into(),
+            ));
+        }
+
+        // Spark resolves persistent tables and expands wildcards over their physical
+        // columns. Plan against just those schemas, without DataFusion's exposed row ID
+        // or temporary tables shadowing persistent names.
+        let catalogs = Arc::new(MemoryCatalogProviderList::new());
+        for reference in references {
+            let source_catalog =
+                self.catalogs
+                    .get(reference.catalog.as_ref())
+                    .ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "Materialized view source {reference} must be a Paimon table"
+                        ))
+                    })?;
+            let identifier = Identifier::new(reference.schema.as_ref(), reference.table.as_ref());
+            let table = source_catalog
+                .get_table(&identifier)
+                .await
+                .map_err(to_datafusion_error)?;
+            let table_schema = table.schema();
+            let options = table_schema.core_options();
+            if options.table_type().map_err(to_datafusion_error)? != TableType::Table
+                || !table_schema.primary_keys().is_empty()
+                || options.has_time_travel_selector()
+                || options.query_auth_enabled()
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "Materialized view source {reference} must be a Paimon append table at its branch head without query authorization"
+                )));
+            }
+            let arrow_schema = paimon::arrow::build_target_arrow_schema(table_schema.fields())
+                .map_err(to_datafusion_error)?;
+            let planning_catalog = catalogs.catalog(&reference.catalog).unwrap_or_else(|| {
+                let catalog = Arc::new(MemoryCatalogProvider::new());
+                catalogs.register_catalog(reference.catalog.to_string(), catalog.clone());
+                catalog
+            });
+            let schema = if let Some(schema) = planning_catalog.schema(&reference.schema) {
+                schema
+            } else {
+                let schema = Arc::new(MemorySchemaProvider::new());
+                planning_catalog.register_schema(&reference.schema, schema.clone())?;
+                schema
+            };
+            schema.register_table(
+                reference.table.to_string(),
+                Arc::new(EmptyTable::new(arrow_schema)),
+            )?;
+        }
+        Ok(catalogs)
+    }
+
     async fn handle_create_view(
         &self,
         create_view: &CreateView,
         sql_options: SQLOptions,
     ) -> DFResult<DataFrame> {
-        if create_view.materialized {
-            return Err(DataFusionError::Plan(
-                "CREATE MATERIALIZED VIEW is not supported".to_string(),
-            ));
-        }
-
         let query_sql = create_view.query.to_string();
 
         if create_view.temporary {
@@ -2359,12 +2728,14 @@ impl SQLContext {
                 self.ctx.enable_ident_normalization(),
             )?;
             let state = self.ctx.state();
-            let query_sql = crate::sql_function::bind_view_query(
+            let query_sql = crate::sql_function::bind_temp_view_query(
                 &state,
                 &query_sql,
+                &self.catalogs,
                 &state.config_options().catalog.default_catalog,
                 &state.config_options().catalog.default_schema,
-            )?;
+            )
+            .await?;
             let (df, reads_metadata) = crate::partition_functions::track_metadata_reads(async {
                 let expanded_query = crate::sql_function::expand_sql(
                     &state,
@@ -2444,7 +2815,10 @@ impl SQLContext {
                 *field = field.clone().with_name(name);
             }
             let fields = paimon::arrow::arrow_fields_to_paimon(&arrow_fields)
-                .map_err(to_datafusion_error)?;
+                .map_err(to_datafusion_error)?
+                .into_iter()
+                .map(|field| field.with_generation_expression(None))
+                .collect();
             let schema = paimon::catalog::ViewSchema::new(
                 fields,
                 query_sql.clone(),
@@ -2909,6 +3283,147 @@ impl SQLContext {
     }
 }
 
+/// Plan a direct single-table SELECT against the same provider used to decide
+/// whether to hide the row ID.
+async fn plan_single_table_wildcard(
+    ctx: &SessionContext,
+    query: &Query,
+    sql: &str,
+) -> DFResult<Option<LogicalPlan>> {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(select.from.as_slice(), [from] if from.joins.is_empty()
+        && matches!(from.relation, TableFactor::Table { args: None, .. }))
+        || !select.projection.iter().any(|item| {
+            matches!(item, SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
+                if *options == WildcardAdditionalOptions::default())
+        })
+    {
+        return Ok(None);
+    }
+
+    // Resolve names from the configured dialect's AST. Inject EXCLUDE after
+    // parsing so the caller's dialect need not support its syntax.
+    let mut state = ctx.state();
+    let config = state.config_options();
+    let Ok(DataFusionStatement::Statement(mut statement)) =
+        state.sql_to_statement(sql, &config.sql_parser.dialect)
+    else {
+        return Ok(None);
+    };
+    let Statement::Query(query) = statement.as_mut() else {
+        return Ok(None);
+    };
+
+    // The planning catalog below contains a single binding.
+    #[derive(Default)]
+    struct MultipleSources(bool);
+    impl Visitor for MultipleSources {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, _: &TableFactor) -> ControlFlow<()> {
+            if std::mem::replace(&mut self.0, true) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    if query.with.is_some()
+        || !query.pipe_operators.is_empty()
+        || query.visit(&mut MultipleSources::default()).is_break()
+    {
+        return Ok(None);
+    }
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        return Ok(None);
+    };
+    let [from] = select.from.as_slice() else {
+        return Ok(None);
+    };
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        version: None,
+        sample: None,
+        ..
+    } = &from.relation
+    else {
+        return Ok(None);
+    };
+    if select.into.is_some()
+        || alias
+            .as_ref()
+            .is_some_and(|alias| !alias.columns.is_empty())
+    {
+        return Ok(None);
+    }
+
+    let reference =
+        object_name_to_table_reference(name.clone(), config.sql_parser.enable_ident_normalization)?;
+    let reference = reference.resolve(
+        &config.catalog.default_catalog,
+        &config.catalog.default_schema,
+    );
+    if !state
+        .catalog_list()
+        .catalog(&reference.catalog)
+        .is_some_and(|catalog| catalog.is::<PaimonCatalogProvider>())
+    {
+        return Ok(None);
+    }
+    let table = match state.schema_for_ref(reference.clone()) {
+        Ok(schema) if schema.is::<PaimonSchemaProvider>() => schema.table(&reference.table).await?,
+        Ok(_) => return Ok(None),
+        Err(_) => None,
+    };
+    if table.as_ref().is_some_and(|table| {
+        table
+            .downcast_ref::<PaimonTableProvider>()
+            .is_some_and(|provider| {
+                provider
+                    .table()
+                    .schema()
+                    .core_options()
+                    .row_tracking_enabled()
+                    && provider
+                        .schema()
+                        .column_with_name(ROW_ID_FIELD_NAME)
+                        .is_some()
+            })
+    }) {
+        for item in &mut select.projection {
+            match item {
+                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
+                    if *options == WildcardAdditionalOptions::default() =>
+                {
+                    options.opt_exclude = Some(ExcludeSelectItem::Single(
+                        vec![Ident::with_quote('"', ROW_ID_FIELD_NAME)].into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Keep the resolved provider local to this plan, under its original name.
+    let schema = Arc::new(MemorySchemaProvider::new());
+    if let Some(table) = table {
+        schema.register_table(reference.table.to_string(), table)?;
+    }
+    let catalog = Arc::new(MemoryCatalogProvider::new());
+    catalog.register_schema(&reference.schema, schema)?;
+    let catalogs = Arc::new(MemoryCatalogProviderList::new());
+    catalogs.register_catalog(reference.catalog.to_string(), catalog);
+    state.register_catalog_list(catalogs);
+    state
+        .statement_to_plan(DataFusionStatement::Statement(statement))
+        .await
+        .map(Some)
+}
+
 fn typed_view_query(view: &paimon::catalog::View) -> DFResult<String> {
     let fields = view.schema().fields();
     if fields.is_empty() {
@@ -3196,8 +3711,31 @@ fn parse_sql_statements(sql: &str) -> DFResult<(Vec<Statement>, bool)> {
             .map(|(_, token)| token)
             .collect();
     }
-    let (mut statements, vector_changed) = crate::vector_type::parse_statements(tokens)
-        .map_err(|error| DataFusionError::Plan(format!("SQL parse error: {error}")))?;
+    let (mut statements, vector_changed) = match crate::vector_type::parse_statements(tokens) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // Hive accepts target columns after PARTITION. Keep the generic
+            // tokens for quoted names, generated names and SQL parameters.
+            let fallback = Tokenizer::new(&dialect, sql)
+                .tokenize_with_location()
+                .ok()
+                .and_then(|tokens| {
+                    Parser::new(&HiveDialect {})
+                        .with_tokens_with_locations(tokens)
+                        .parse_statements()
+                        .ok()
+                });
+            match fallback {
+                Some(statements)
+                    if matches!(&statements[..], [statement] if
+                    statement_insert(statement).is_some_and(|insert| insert.partitioned.is_some())) =>
+                {
+                    (statements, true)
+                }
+                _ => return Err(DataFusionError::Plan(format!("SQL parse error: {error}"))),
+            }
+        }
+    };
     crate::geospatial::quote_cast_types(&mut statements);
     if create_function_if_not_exists {
         let Some(Statement::CreateFunction(create_function)) = statements.first_mut() else {
@@ -3665,6 +4203,20 @@ fn alter_column_to_schema_change(
 }
 
 fn column_def_to_paimon_type(col: &ColumnDef) -> DFResult<PaimonDataType> {
+    if col.options.iter().any(|option| {
+        matches!(
+            option.option,
+            ColumnOption::Generated {
+                generation_expr: Some(_),
+                ..
+            }
+        )
+    }) {
+        return Err(DataFusionError::NotImplemented(format!(
+            "Defining generated column '{}' in SQL is unsupported",
+            col.name
+        )));
+    }
     sql_data_type_to_paimon_type(&col.data_type, column_def_nullable(col))
 }
 
@@ -3673,6 +4225,246 @@ fn column_def_comment(col: &ColumnDef) -> Option<String> {
         ColumnOption::Comment(comment) => Some(comment.clone()),
         _ => None,
     })
+}
+
+fn sparse_column_default(column: &ColumnDef) -> DFResult<Option<String>> {
+    let Some(default) = column.options.iter().find_map(|opt| match &opt.option {
+        ColumnOption::Default(expr) => Some(expr),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    match default {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::Null => Ok(None),
+            SqlValue::SingleQuotedString(text) => Ok(Some(format!("'{text}'"))),
+            SqlValue::Number(..) | SqlValue::Boolean(_) => Ok(Some(default.to_string())),
+            _ => Err(plan_datafusion_err!(
+                "Unsupported default for column '{}': {default}",
+                column.name
+            )),
+        },
+        SqlExpr::TypedString(value) => Ok(Some(value.value.to_string())),
+        SqlExpr::UnaryOp { expr, .. } if matches!(expr.as_ref(), SqlExpr::Value(value) if matches!(value.value, SqlValue::Number(..))) => {
+            Ok(Some(default.to_string()))
+        }
+        _ => Err(plan_datafusion_err!(
+            "Expected a literal default for column '{}': {default}",
+            column.name
+        )),
+    }
+}
+
+fn is_insert_default(expr: &SqlExpr) -> bool {
+    matches!(expr, SqlExpr::Identifier(ident) if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default"))
+}
+
+fn insert_has_default(insert: &Insert) -> bool {
+    matches!(insert.source.as_deref().map(|query| query.body.as_ref()),
+        Some(SetExpr::Values(values)) if values.rows.iter().any(|row| row.content.iter().any(is_insert_default))
+    )
+}
+
+fn sparse_insert_needs_planning(insert: &Insert) -> bool {
+    if insert.overwrite && insert.partitioned.is_some() {
+        // The dedicated partition-overwrite handler supplies the partition
+        // scope to commit, including when the source produces no rows.
+        return false;
+    }
+    !insert.columns.is_empty() || insert.partitioned.is_some() || insert_has_default(insert)
+}
+
+fn statement_insert(statement: &Statement) -> Option<&Insert> {
+    let inner = match statement {
+        Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
+            statement.as_ref()
+        }
+        statement => statement,
+    };
+    match inner {
+        Statement::Insert(insert) => Some(insert),
+        _ => None,
+    }
+}
+
+fn is_sparse_insert_table(schema: &paimon::spec::TableSchema) -> bool {
+    !schema.primary_keys().is_empty()
+        && schema
+            .core_options()
+            .merge_engine()
+            .is_ok_and(|engine| engine == MergeEngine::SparseUpdate)
+}
+
+fn project_sparse_insert(
+    plan: &mut LogicalPlan,
+    columns: &[ObjectName],
+    normalize: bool,
+) -> DFResult<()> {
+    use datafusion::logical_expr::Statement as LogicalStatement;
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let dml = match plan {
+        LogicalPlan::Dml(dml) => dml,
+        LogicalPlan::Analyze(analyze) => {
+            return project_sparse_insert(Arc::make_mut(&mut analyze.input), columns, normalize)
+        }
+        LogicalPlan::Explain(explain) => {
+            return project_sparse_insert(Arc::make_mut(&mut explain.plan), columns, normalize)
+        }
+        LogicalPlan::Statement(LogicalStatement::Prepare(prepare)) => {
+            return project_sparse_insert(Arc::make_mut(&mut prepare.input), columns, normalize);
+        }
+        _ => return Ok(()),
+    };
+    if !source_as_provider(&dml.target)
+        .ok()
+        .is_some_and(|provider| {
+            provider
+                .downcast_ref::<PaimonTableProvider>()
+                .is_some_and(|provider| is_sparse_insert_table(provider.table().schema()))
+        })
+    {
+        return Ok(());
+    }
+    // DataFusion's INSERT planner resolves and casts each supplied expression.
+    // Remove its default/NULL projections for omitted fields before the sink
+    // validates and expands the sparse write.
+    let columns = columns
+        .iter()
+        .map(|name| {
+            object_name_to_single_identifier(name, normalize)
+                .map(|name| LogicalExpr::Column(Column::from_name(name)))
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    dml.input = Arc::new(
+        LogicalPlanBuilder::from(Arc::clone(&dml.input))
+            .project(columns)?
+            .build()?,
+    );
+    Ok(())
+}
+
+fn rewrite_sparse_insert(
+    insert: &Insert,
+    schema: &paimon::spec::TableSchema,
+    normalize: bool,
+    state: &SessionState,
+) -> DFResult<Insert> {
+    let mut insert = insert.clone();
+    let partitioned = insert.partitioned.take().unwrap_or_default();
+    let partitions = parse_static_partitions(
+        &partitioned,
+        &schema.partition_fields(),
+        schema.fields(),
+        normalize,
+        state,
+    )?;
+    let supplied = if !insert.columns.is_empty() {
+        insert
+            .columns
+            .iter()
+            .map(|name| object_name_to_single_identifier(name, normalize))
+            .collect::<DFResult<Vec<_>>>()?
+    } else if !insert.after_columns.is_empty() {
+        insert
+            .after_columns
+            .iter()
+            .map(|name| normalize_schema_identifier(name, normalize))
+            .collect()
+    } else {
+        schema
+            .fields()
+            .iter()
+            .filter(|field| !partitions.contains_key(field.name()))
+            .map(|field| field.name().to_string())
+            .collect()
+    };
+    let source = insert
+        .source
+        .as_mut()
+        .ok_or_else(|| plan_datafusion_err!("INSERT requires a source query"))?;
+    if let SetExpr::Values(values) = source.body.as_mut() {
+        let mut defaults = HashMap::new();
+        for row in &mut values.rows {
+            for (index, expr) in row.content.iter_mut().enumerate() {
+                if !is_insert_default(expr) {
+                    continue;
+                }
+                let name = supplied
+                    .get(index)
+                    .ok_or_else(|| plan_datafusion_err!("DEFAULT has no target column"))?;
+                let default = match defaults.entry(index) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let field = schema
+                            .fields()
+                            .iter()
+                            .find(|field| field.name() == name)
+                            .ok_or_else(|| {
+                                plan_datafusion_err!("Unknown target column '{name}'")
+                            })?;
+                        let value = paimon::table::column_default_value(field)
+                            .map_err(to_datafusion_error)?
+                            .map(|value| ScalarValue::try_from_array(&value, 0))
+                            .transpose()?
+                            .unwrap_or(ScalarValue::Null);
+                        entry.insert(datafusion::sql::unparser::expr_to_sql(
+                            &LogicalExpr::Literal(value, None),
+                        )?)
+                    }
+                };
+                *expr = default.clone();
+            }
+        }
+    }
+    let mut columns = supplied
+        .into_iter()
+        .map(|name| {
+            ObjectName(vec![ObjectNamePart::Identifier(Ident::with_quote(
+                '"', name,
+            ))])
+        })
+        .collect::<Vec<_>>();
+    if !partitions.is_empty() {
+        let mut static_values = Vec::with_capacity(partitions.len());
+        let source_aliases = (0..columns.len())
+            .map(|index| format!("_paimon_input_{index}"))
+            .collect::<Vec<_>>();
+        for expr in partitioned {
+            let SqlExpr::BinaryOp { left, right, .. } = expr else {
+                continue;
+            };
+            let SqlExpr::Identifier(name) = *left else {
+                unreachable!("validated partition column")
+            };
+            let name = Ident::with_quote('"', normalize_schema_identifier(&name, normalize));
+            static_values.push(*right);
+            columns.push(ObjectName(vec![ObjectNamePart::Identifier(name)]));
+        }
+        if let SetExpr::Values(values) = source.body.as_mut() {
+            for row in &mut values.rows {
+                row.content.extend(static_values.iter().cloned());
+            }
+        } else {
+            let projection = static_values
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| format!("{expr} AS _paimon_partition_{index}"))
+                .collect::<Vec<_>>();
+            let query = format!(
+                "SELECT _paimon_insert_source.*, {} FROM ({source}) AS _paimon_insert_source({})",
+                projection.join(", "),
+                source_aliases.join(", "),
+            );
+            *source = Parser::new(&GenericDialect {})
+                .try_with_sql(&query)?
+                .parse_query()?;
+        }
+    }
+    insert.columns = columns;
+    insert.after_columns.clear();
+    Ok(insert)
 }
 
 fn extract_primary_keys(
@@ -5255,6 +6047,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn from_unixtime_resolves_the_zone_after_catalog_function_expansion() {
+        use datafusion::common::ScalarValue;
+
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql(
+            "CREATE FUNCTION zone_for_unixtime() RETURNS STRING \
+             LANGUAGE SQL IMMUTABLE RETURN 'UTC'",
+        )
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE TEMP VIEW zone_view AS
+             SELECT explode([1,2]) AS n, from_unixtime(1, zone_for_unixtime()) AS ts",
+        )
+        .await
+        .unwrap();
+        for (sql, expected_rows) in [
+            ("SELECT from_unixtime(1, zone_for_unixtime()) AS ts", 1),
+            ("SELECT ts FROM zone_view ORDER BY n", 2),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected_rows
+            );
+            for batch in batches {
+                for row in 0..batch.num_rows() {
+                    assert_eq!(
+                        ScalarValue::try_from_array(batch.column(0), row).unwrap(),
+                        ScalarValue::TimestampSecond(Some(1), Some("UTC".into()))
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn spark_functions_resolve_locally_in_persistent_functions_and_views() {
         use datafusion::common::ScalarValue;
         let catalog = Arc::new(MockCatalog::new());
@@ -5611,6 +6440,45 @@ mod tests {
         assert_eq!(
             datafusion::common::ScalarValue::try_from_array(recreated[0].column(0), 0).unwrap(),
             datafusion::common::ScalarValue::Int64(Some(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn regenerated_temporary_view_keeps_its_native_unnest_binding() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql(
+            "CREATE TEMPORARY VIEW paimon.default.bound_generators AS \
+             SELECT explode([1,2]) AS item, src FROM \
+             (SELECT unnest_outer(CAST([] AS BIGINT[])) AS src) AS source",
+        )
+        .await
+        .unwrap();
+        let definition = shown_view_definition(&ctx, "paimon.default.bound_generators").await;
+        ctx.sql("DROP TEMPORARY VIEW paimon.default.bound_generators")
+            .await
+            .unwrap();
+        ctx.sql(
+            "CREATE FUNCTION paimon.other.unnest_outer(xs ARRAY<BIGINT>) RETURNS BIGINT RETURN 99",
+        )
+        .await
+        .unwrap();
+        ctx.sql("USE paimon.other").await.unwrap();
+        ctx.sql(&definition).await.unwrap();
+        let batches = ctx
+            .sql("SELECT count(*), count(src) FROM paimon.default.bound_generators")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let counts = batches[0]
+            .columns()
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            counts,
+            [ScalarValue::Int64(Some(2)), ScalarValue::Int64(Some(0))]
         );
     }
 
@@ -6378,6 +7246,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persistent_rest_catalog_function_resolves_before_projection_explode() {
+        let catalog = Arc::new(MockCatalog::new());
+        let ctx = make_sql_context(catalog).await;
+        ctx.sql("CREATE FUNCTION explode(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMP VIEW exploded AS SELECT explode(41) AS answer")
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT explode(41) AS answer",
+            "SELECT paimon.default.explode(41) AS answer",
+            "SELECT answer FROM exploded",
+        ] {
+            let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+            let answers = batches[0]
+                .column_by_name("answer")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(answers.values().as_ref(), &[42], "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cosine_similarity_checks_the_catalog_before_using_its_builtin() {
+        let catalog = Arc::new(MockCatalog::new());
+        let ctx = make_sql_context(catalog).await;
+        ctx.sql(
+            "CREATE FUNCTION paimon.owner.score(x BIGINT) RETURNS DOUBLE \
+             RETURN cosine_similarity([x,0], [1,0])",
+        )
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE TEMP VIEW builtin_score AS SELECT cosine_similarity([1,0], [1,0]) AS score",
+        )
+        .await
+        .unwrap();
+        ctx.sql("CREATE FUNCTION cosine_similarity(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMP VIEW custom_score AS SELECT cosine_similarity(41) AS score")
+            .await
+            .unwrap();
+
+        let batches = ctx
+            .sql(
+                "SELECT cosine_similarity(41) AS direct, paimon.owner.score(1) AS owner_score, \
+                 b.score AS builtin, c.score AS stored \
+                 FROM builtin_score b CROSS JOIN custom_score c",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let values = batches[0]
+            .columns()
+            .iter()
+            .map(|column| ScalarValue::try_from_array(column, 0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [
+                ScalarValue::Int64(Some(42)),
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Float64(Some(1.0)),
+                ScalarValue::Int64(Some(42)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_function_expansion_preserves_compatibility_projection_names() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql("CREATE FUNCTION custom_echo(x STRING) RETURNS STRING RETURN x")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql(
+                r#"SELECT "custom_echo('abc') LIKE 'a%' ESCAPE '!'" FROM
+                   (SELECT custom_echo('abc') LIKE 'a%' ESCAPE '!') AS t"#,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Boolean(Some(true)),
+        );
+    }
+
+    #[tokio::test]
+    async fn projection_explode_can_share_a_select_with_a_catalog_scalar_named_unnest() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        ctx.sql("CREATE FUNCTION unnest(x BIGINT) RETURNS BIGINT RETURN x + 1")
+            .await
+            .unwrap();
+        let query = "SELECT explode([1,2]) AS item, unnest(41) AS answer";
+        ctx.sql(&format!("CREATE TEMP VIEW catalog_unnest AS {query}"))
+            .await
+            .unwrap();
+        for sql in [
+            format!("{query} ORDER BY item"),
+            "SELECT item, answer FROM catalog_unnest ORDER BY item".to_string(),
+        ] {
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            let rows: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        (
+                            ScalarValue::try_from_array(batch.column(0), row).unwrap(),
+                            ScalarValue::try_from_array(batch.column(1), row).unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(42))),
+                    (ScalarValue::Int64(Some(2)), ScalarValue::Int64(Some(42))),
+                ],
+                "{sql}",
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn persistent_rest_catalog_function_supports_array_argument() {
         let catalog = Arc::new(MockCatalog::new());
         let ctx = make_sql_context(Arc::clone(&catalog)).await;
@@ -7041,7 +8044,7 @@ mod tests {
 
         ctx.sql(
             "CREATE VIEW paimon.default.named_view (renamed) \
-             AS SELECT CAST(42 AS BIGINT) AS answer",
+             AS SELECT with_metadata(42, 'paimon:generationExpression', 'YEAR(event_time)') AS event_year",
         )
         .await
         .unwrap();
@@ -7050,7 +8053,9 @@ mod tests {
             .get_view(&Identifier::new("default", "named_view"))
             .await
             .unwrap();
-        assert_eq!(view.schema().fields()[0].name(), "renamed");
+        let field = &view.schema().fields()[0];
+        assert_eq!(field.name(), "renamed");
+        assert_eq!(field.generation_expression(), None);
     }
 
     #[tokio::test]
@@ -7069,6 +8074,45 @@ mod tests {
         assert!(error
             .to_string()
             .contains("view column list has 2 columns but query produces 1 columns"));
+    }
+
+    #[tokio::test]
+    async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "arity_mismatch",
+            "SELECT 1 AS answer, 2 AS extra",
+        );
+        add_bigint_view(
+            &catalog,
+            "default",
+            "type_mismatch",
+            "SELECT make_array(1, 2) AS answer",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        for (name, message) in [
+            (
+                "arity_mismatch",
+                "declares 1 fields but its query returns 2",
+            ),
+            (
+                "type_mismatch",
+                "declares column 'answer' as Int64 but its query returns List",
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!("SELECT * FROM paimon.default.{name}"))
+                .await
+                .expect_err("stored view should fail during planning");
+            assert!(
+                matches!(&error, DataFusionError::External(source) if source.is::<crate::ViewSchemaMismatch>()),
+                "{error}"
+            );
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -8380,6 +9424,24 @@ mod tests {
             .await
             .is_err());
         assert_eq!(catalog.get_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn single_table_wildcard_resolves_database_once() {
+        let catalog = Arc::new(ProbeTrackingCatalog::new());
+        let mut ctx = SQLContext::new();
+        ctx.register_catalog_with_default_db("paimon", catalog.clone(), None)
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMPORARY TABLE paimon.analytics.source AS SELECT 1 AS id")
+            .await
+            .unwrap();
+
+        let before = catalog.get_count();
+        ctx.sql("SELECT * FROM paimon.analytics.source")
+            .await
+            .unwrap();
+        assert_eq!(catalog.get_count(), before + 1);
     }
 
     fn assert_sql_type_to_paimon(
@@ -9798,8 +10860,6 @@ mod tests {
         assert!(opts.is_empty());
     }
 
-    // ==================== TRUNCATE TABLE / DROP PARTITIONS tests ====================
-
     async fn setup_fs_sql_context() -> (tempfile::TempDir, SQLContext) {
         use paimon::{CatalogOptions, FileSystemCatalog, Options};
 
@@ -9821,6 +10881,326 @@ mod tests {
 
         (temp_dir, sql_context)
     }
+
+    #[tokio::test]
+    async fn sparse_update_insert_preserves_omitted_columns() {
+        let (warehouse, ctx) = setup_fs_sql_context().await;
+        for sql in [
+            "CREATE TABLE paimon.test_db.profiles (
+                id INT, city STRING, score INT DEFAULT 7, PRIMARY KEY (id)
+            ) WITH ('bucket' = '1', 'merge-engine' = 'sparse-update', 'write-only' = 'true')",
+            "INSERT INTO paimon.test_db.profiles VALUES (1, 'London', 25)",
+            "INSERT INTO paimon.test_db.profiles (city, id) VALUES (NULL, 1), ('Paris', 2)",
+            "INSERT INTO paimon.test_db.profiles (id, score) SELECT 3, CAST(NULL AS INT)",
+            "PREPARE set_city AS INSERT INTO paimon.test_db.profiles (id, city) VALUES (1, 'Berlin')",
+            "EXECUTE set_city",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let input = warehouse.path().join("profiles.csv");
+        std::fs::write(&input, "id,city\n2,Nice\n").unwrap();
+        let sql = format!(
+            "EXPLAIN ANALYZE INSERT INTO paimon.test_db.profiles (id, city)
+                SELECT * FROM read_files('{}', format => 'csv', header => true)",
+            input.display(),
+        );
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let batches = ctx
+            .sql("SELECT id, city, score FROM paimon.test_db.profiles ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            [
+                "+----+--------+-------+",
+                "| id | city   | score |",
+                "+----+--------+-------+",
+                "| 1  | Berlin | 25    |",
+                "| 2  | Nice   | 7     |",
+                "| 3  |        |       |",
+                "+----+--------+-------+",
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
+    async fn sparse_update_insert_supports_static_partitions_defaults_and_time_travel() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        for sql in [
+            "CREATE TABLE paimon.test_db.profiles (
+                id INT, score INT DEFAULT 7, city STRING DEFAULT 'new', pt STRING,
+                PRIMARY KEY (id, pt)
+            ) PARTITIONED BY (pt) WITH ('bucket' = '2', 'merge-engine' = 'sparse-update', 'write-only' = 'true')",
+            "INSERT INTO paimon.test_db.profiles VALUES (1, 25, 'London', 'p')",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (city, id)
+                VALUES ('Oslo', 1), ('Paris', 2)",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (id, score)
+                VALUES (1, DEFAULT), (3, NULL)",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (id, city)
+                SELECT 2 AS id, 'Lyon' AS pt",
+            "INSERT INTO paimon.test_db.profiles PARTITION (pt = 'p') (id, city)
+                SELECT id, city FROM paimon.test_db.profiles VERSION AS OF 1",
+        ] {
+            ctx.sql(sql).await.unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .collect().await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let batches = ctx
+            .sql("SELECT id, score, city, pt FROM paimon.test_db.profiles ORDER BY id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            [
+                "+----+-------+--------+----+",
+                "| id | score | city   | pt |",
+                "+----+-------+--------+----+",
+                "| 1  | 7     | London | p  |",
+                "| 2  | 7     | Lyon   | p  |",
+                "| 3  |       | new    | p  |",
+                "+----+-------+--------+----+",
+            ],
+            &batches
+        );
+        let ddl = ctx
+            .sql("SHOW CREATE TABLE paimon.test_db.profiles")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert!(ddl[0].columns().iter().any(|column| {
+            column
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_some_and(|strings| {
+                    strings
+                        .iter()
+                        .flatten()
+                        .any(|ddl| ddl.contains("DEFAULT '7'"))
+                })
+        }));
+    }
+
+    #[tokio::test]
+    async fn materialized_view_persists_empty_spark_backing_table() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql(
+            "CREATE TABLE paimon.test_db.events (id INT NOT NULL, label STRING) WITH (
+                'bucket' = '-1',
+                'row-tracking.enabled' = 'true',
+                'data-evolution.enabled' = 'true'
+            )",
+        )
+        .await
+        .unwrap();
+        ctx.sql("INSERT INTO paimon.test_db.events (id, label) VALUES (1, 'a')")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        ctx.sql("CREATE TEMPORARY VIEW paimon.test_db.events AS SELECT 0 AS shadowed")
+            .await
+            .unwrap();
+
+        let query = "WITH visible AS (SELECT e.* FROM events AS e) SELECT * FROM visible";
+        ctx.sql(&format!(
+            "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+        ))
+        .await
+        .unwrap();
+        ctx.sql(
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS paimon.test_db.event_mv AS SELECT id FROM missing",
+        )
+        .await
+        .unwrap();
+        let error = ctx
+            .sql(&format!(
+                "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+
+        let table = ctx.catalogs["paimon"]
+            .get_table(&Identifier::new("test_db", "event_mv"))
+            .await
+            .unwrap();
+        let schema = table.schema();
+        let field_names: Vec<_> = schema.fields().iter().map(|field| field.name()).collect();
+        assert_eq!(field_names, ["id", "label"]);
+        assert_eq!(
+            schema.fields()[0].data_type(),
+            &PaimonDataType::Int(IntType::with_nullable(false))
+        );
+        assert!(schema.fields()[1].data_type().is_nullable());
+        assert!(schema.partition_keys().is_empty());
+        assert!(schema.primary_keys().is_empty());
+        let options = schema.core_options();
+        assert_eq!(options.table_type().unwrap(), TableType::MaterializedTable);
+        assert_eq!(options.bucket(), -1);
+        assert!(options.row_tracking_enabled());
+        assert!(options.data_evolution_enabled());
+        assert!(options.deletion_vectors_enabled());
+        assert_eq!(options.file_format(), "parquet");
+        assert_eq!(
+            schema.options()["materialized-table.definition-query"],
+            query
+        );
+        assert!(table
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn materialized_view_accepts_ordinary_append_sources() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        for ddl in [
+            "CREATE TABLE paimon.test_db.events (id INT NOT NULL, label STRING)",
+            "CREATE TABLE paimon.test_db.metrics (id INT NOT NULL, day INT) PARTITIONED BY (day)
+             WITH ('bucket' = '2', 'bucket-key' = 'id')",
+            "CREATE TABLE paimon.test_db.details (id INT NOT NULL, value INT) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        ] {
+            ctx.sql(ddl).await.unwrap();
+        }
+
+        for (name, query, expected_fields) in [
+            (
+                "event_mv",
+                "SELECT * FROM events WHERE id > 0",
+                ["id", "label"],
+            ),
+            (
+                "metric_mv",
+                "SELECT day, COUNT(*) AS n FROM metrics GROUP BY day",
+                ["day", "n"],
+            ),
+            (
+                "detail_mv",
+                "SELECT e.id, d.value FROM events AS e JOIN details AS d ON e.id = d.id",
+                ["id", "value"],
+            ),
+        ] {
+            ctx.sql(&format!(
+                "CREATE MATERIALIZED VIEW paimon.test_db.{name} AS {query}"
+            ))
+            .await
+            .unwrap();
+            let table = ctx.catalogs["paimon"]
+                .get_table(&Identifier::new("test_db", name))
+                .await
+                .unwrap();
+            let schema = table.schema();
+            let field_names: Vec<_> = schema.fields().iter().map(|field| field.name()).collect();
+            assert_eq!(field_names, expected_fields);
+            assert_eq!(
+                schema.options()["materialized-table.definition-query"],
+                query
+            );
+            let options = schema.core_options();
+            assert_eq!(options.table_type().unwrap(), TableType::MaterializedTable);
+            assert!(options.data_evolution_enabled());
+            assert!(table
+                .snapshot_manager()
+                .get_latest_snapshot()
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn materialized_view_requires_spark_identifier_quotes() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql(
+            "CREATE TABLE paimon.test_db.events (tag STRING) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        )
+        .await
+        .unwrap();
+
+        let Err(error) = ctx
+            .sql(
+                r#"CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS
+                   SELECT "tag" AS tag FROM events"#,
+            )
+            .await
+        else {
+            panic!("creation accepted a double-quoted identifier");
+        };
+        assert!(error.to_string().contains("Use backticks"), "{error}");
+        let catalog = &ctx.catalogs["paimon"];
+        let identifier = Identifier::new("test_db", "event_mv");
+        assert!(matches!(
+            catalog.get_table(&identifier).await,
+            Err(paimon::Error::TableNotExist { .. })
+        ));
+
+        let query = r#"SELECT `tag` AS tag, '"tag"' AS label FROM events"#;
+        ctx.sql(&format!(
+            "CREATE MATERIALIZED VIEW paimon.test_db.event_mv AS {query}"
+        ))
+        .await
+        .unwrap();
+        let table = catalog.get_table(&identifier).await.unwrap();
+        assert_eq!(
+            table.schema().options()["materialized-table.definition-query"],
+            query
+        );
+    }
+
+    #[tokio::test]
+    async fn materialized_view_rejects_invalid_sources_and_reserved_output_names() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        for ddl in [
+            "CREATE TABLE paimon.test_db.keyed (id INT NOT NULL, PRIMARY KEY (id))
+             WITH ('bucket' = '1')",
+            "CREATE TABLE paimon.test_db.historical (id INT) WITH ('scan.snapshot-id' = '1')",
+            "CREATE TABLE paimon.test_db.protected (id INT) WITH ('query-auth.enabled' = 'true')",
+            "CREATE TABLE paimon.test_db.events (id INT) WITH (
+                'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
+            )",
+        ] {
+            ctx.sql(ddl).await.unwrap();
+        }
+        for (query, message) in [
+            ("SELECT id FROM keyed", "must be a Paimon append table"),
+            ("SELECT id FROM historical", "must be a Paimon append table"),
+            ("SELECT id FROM protected", "must be a Paimon append table"),
+            ("SELECT 1 AS id", "requires a Paimon append source"),
+            (
+                "SELECT id AS SOURCE_ROW_ID FROM events",
+                "source_row_id is reserved",
+            ),
+        ] {
+            let error = ctx
+                .sql(&format!(
+                    "CREATE MATERIALIZED VIEW paimon.test_db.invalid_mv AS {query}"
+                ))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert!(matches!(
+            ctx.catalogs["paimon"]
+                .get_table(&Identifier::new("test_db", "invalid_mv"))
+                .await,
+            Err(paimon::Error::TableNotExist { .. })
+        ));
+    }
+
+    // ==================== TRUNCATE TABLE / DROP PARTITIONS tests ====================
 
     async fn collect_partition_rows(
         sql_context: &SQLContext,

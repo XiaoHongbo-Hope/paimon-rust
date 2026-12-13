@@ -369,10 +369,9 @@ impl GlobalIndexScanner {
                     vec![crate::rtree::RTreeFileSource { meta, reader }],
                     (entry.row_range_end - entry.row_range_start + 1) as u64,
                     context.cache.clone(),
-                    context.batch_bytes,
+                    crate::rtree::RTreeIndexReader::DEFAULT_BATCH_BYTES,
                 )
-                .map_err(|e| Self::query_error(entry, e))?
-                .with_permits(context.permits.clone());
+                .map_err(|e| Self::query_error(entry, e))?;
                 Ok(OpenedGlobalIndexReader::RTree(reader))
             }
             GlobalIndexFileKind::FM => self
@@ -415,7 +414,7 @@ impl GlobalIndexScanner {
                 .size
         };
         let file_reader = input
-            .reader()
+            .reader_with_size(file_size)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         FMGlobalIndexReader::open_with_context(
@@ -428,7 +427,6 @@ impl GlobalIndexScanner {
                 self.field_options(entry)
                     .map_or(&self.fm_read_context, |s| &s.fm_context),
             ),
-            entry.file_name.clone(),
         )
         .await
     }

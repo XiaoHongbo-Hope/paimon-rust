@@ -84,6 +84,10 @@ Arrow buffers unchanged and releases its working reservation when its decoder is
 dropped, including cancellation. Metadata, merge state, transient batches and
 allocation overhead are not fully accounted, so the pool is not an RSS limit.
 
+`EXPLAIN ANALYZE` reports `planned_splits`, `planned_files`, and
+`planned_file_bytes` for unrestricted Paimon scans. The file-byte count uses
+the sizes in metadata after scan planning and before reader-side pruning.
+
 ## REST Catalog views and SQL functions
 
 `SQLContext` can read, execute, create, and drop persistent views and SQL scalar functions in a Paimon REST Catalog:
@@ -124,7 +128,7 @@ DROP FUNCTION [IF EXISTS] function_name;
   REST delete request. `IF EXISTS` ignores only a missing function. Multiple targets, argument
   signatures, `CASCADE`, `RESTRICT`, and `DROP TEMPORARY FUNCTION` are not supported for Paimon catalogs.
   Catalogs without persistent function support may return `Unsupported`.
-- `CREATE OR REPLACE VIEW`, materialized/secure views, comments/options, persistent `ALTER VIEW`,
+- `CREATE OR REPLACE VIEW`, secure views, comments/options, persistent `ALTER VIEW`,
   `CREATE OR REPLACE/ALTER/TEMPORARY FUNCTION`, and persistent `ALTER FUNCTION`
   are not supported. Lambda/file, aggregate/table/multi-return, non-deterministic, Stable/Volatile,
   and non-SQL functions are also not supported.
@@ -148,5 +152,13 @@ ctx.sql("CREATE FUNCTION plus_one(x BIGINT) RETURNS BIGINT RETURN x + 1").await?
 let view = ctx.sql("SELECT * FROM analytics_view").await?;
 let function = ctx.sql("SELECT plus_one(score) FROM scores").await?;
 ```
+
+## Materialized views refreshed by Spark
+
+`SQLContext` registers an empty Paimon backing table for
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS query`. Use a Spark-compatible
+query over persistent Paimon append tables, including Data Evolution tables. Then run
+`REFRESH MATERIALIZED VIEW name` in Spark against the same Paimon catalog and
+warehouse to populate the table. See the [SQL guide](../../../docs/src/sql.md#create-materialized-view).
 
 See the [documentation](https://paimon.apache.org/docs/rust/datafusion/) for getting started guide and more details.

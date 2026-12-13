@@ -20,9 +20,8 @@ use crate::spec::{extract_datum_from_arrow, CoreOptions, DataField};
 use crate::table::bitmap_global_index_format::{
     make_bitmap_key_comparator, serialize_bitmap_datum,
 };
-use crate::table::bitmap_global_index_writer::write_sorted_bitmap_section;
-use crate::table::centroid_bitmap::add_section;
-use crate::table::centroid_index::{self, Descriptor, Role};
+use crate::table::bitmap_global_index_writer::write_sorted_bitmap_file;
+use crate::table::centroid_index::{self, BatchRange, Descriptor, Role};
 use crate::table::index_build::{
     fields::validate_btree_field,
     sort::{IndexSorter, SortedRows},
@@ -44,7 +43,6 @@ pub(super) struct BitmapBuild {
     fields: Vec<DataField>,
     options: SortedIndexWriteOptions,
     sort_budget: usize,
-    schema_id: i64,
 }
 
 impl BitmapBuild {
@@ -79,16 +77,27 @@ impl BitmapBuild {
                     .ok_or_else(|| {
                         centroid_index::invalid(format!("Unknown centroid bitmap field '{column}'"))
                     })?;
-                validate_btree_field(field)?;
                 Ok(field.clone())
             })
             .collect::<Result<Vec<_>>>()?;
+        Self::from_fields(fields, options)
+    }
+
+    pub(super) fn from_fields(
+        fields: Vec<DataField>,
+        options: &HashMap<String, String>,
+    ) -> Result<Option<Self>> {
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        for field in &fields {
+            validate_btree_field(field)?;
+        }
         let sort_budget = CoreOptions::new(options).write_buffer_size()? / fields.len();
         Ok(Some(Self {
             fields,
             options: SortedIndexWriteOptions::from_options("bitmap", options)?,
             sort_budget,
-            schema_id: table.schema().id(),
         }))
     }
 
@@ -96,34 +105,39 @@ impl BitmapBuild {
         self.fields.iter()
     }
 
+    pub(super) fn sorters(&self) -> Vec<IndexSorter> {
+        self.fields()
+            .map(|field| {
+                IndexSorter::new(
+                    self.sort_budget,
+                    make_bitmap_key_comparator(field.data_type()),
+                )
+            })
+            .collect()
+    }
+
     pub(super) async fn write(
         &self,
         output: OutputFile,
-        columns: Vec<SortedRows>,
+        rows: SortedRows,
         row_count: i64,
-        model_id: &str,
-        centroid: usize,
+        field_id: i32,
+        batch: BatchRange,
     ) -> Result<IndexPayload> {
         let mut writer = output.writer().await?;
-        let mut directory = self.schema_id.to_be_bytes().to_vec();
-        for column in columns {
-            let (length, result) =
-                write_sorted_bitmap_section(writer.as_mut(), column, &self.options).await?;
-            if result.row_count != row_count as u64 {
-                return Err(centroid_index::invalid(
-                    "Centroid Bitmap row count mismatch",
-                ));
-            }
-            add_section(&mut directory, length, &result.meta.serialize())?;
+        let result = write_sorted_bitmap_file(writer.as_mut(), rows, &self.options).await?;
+        if result.row_count != row_count as u64 {
+            return Err(centroid_index::invalid(
+                "Centroid Bitmap row count mismatch",
+            ));
         }
         writer.close().await?;
         Ok(IndexPayload {
             row_count,
             index_meta: Descriptor {
-                model_id,
-                version: 2,
-                role: Role::Bitmap(centroid),
-                payload: Some(&directory),
+                role: Role::Bitmap(field_id as usize),
+                batch: Some(batch),
+                payload: Some(&result.meta.serialize()),
             }
             .encode()?,
         })
@@ -237,26 +251,21 @@ pub(super) struct BitmapSpillReader {
 impl BitmapSpillReader {
     /// Both the routed IDs and the spilled offsets follow source row order.
     /// Relative seeks retain buffered reads for nearby rows.
-    pub(super) fn sort(
+    pub(super) fn add_rows(
         &mut self,
-        bitmap: &BitmapBuild,
+        sorters: &mut [IndexSorter],
         row_ids: impl Iterator<Item = Result<i64>>,
-    ) -> Result<Vec<SortedRows>> {
-        let mut sorters = bitmap
-            .fields()
-            .map(|field| {
-                IndexSorter::new(
-                    bitmap.sort_budget,
-                    make_bitmap_key_comparator(field.data_type()),
-                )
-            })
-            .collect::<Vec<_>>();
+        row_id_base: i64,
+    ) -> Result<()> {
         self.offsets.rewind().map_err(spill_error)?;
         self.keys.rewind().map_err(spill_error)?;
         let mut offsets_pos = 0;
         let mut keys_pos = 0;
         for row_id in row_ids {
             let row_id = row_id?;
+            let bitmap_row_id = row_id_base
+                .checked_add(row_id)
+                .ok_or_else(|| centroid_index::invalid("Centroid Bitmap position overflow"))?;
             let offset =
                 offset_slot(u64::try_from(row_id).map_err(crate::table::index_build::error)?)?;
             seek_relative(&mut self.offsets, offsets_pos, offset)?;
@@ -268,7 +277,7 @@ impl BitmapSpillReader {
                 .ok_or_else(|| centroid_index::invalid("Missing scalar key for a centroid row"))?;
             seek_relative(&mut self.keys, keys_pos, key_offset)?;
             keys_pos = key_offset;
-            for sorter in &mut sorters {
+            for sorter in &mut *sorters {
                 let mut bytes = [0; size_of::<u32>()];
                 self.keys.read_exact(&mut bytes).map_err(spill_error)?;
                 keys_pos += bytes.len() as u64;
@@ -281,10 +290,10 @@ impl BitmapSpillReader {
                     keys_pos += u64::from(len);
                     Some(key)
                 };
-                sorter.push((key, row_id))?;
+                sorter.push((key, bitmap_row_id))?;
             }
         }
-        sorters.into_iter().map(IndexSorter::finish).collect()
+        Ok(())
     }
 }
 

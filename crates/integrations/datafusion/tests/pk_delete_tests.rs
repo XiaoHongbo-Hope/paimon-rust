@@ -457,6 +457,72 @@ async fn primary_key_delete_preserves_partition_and_composite_key() {
 }
 
 #[tokio::test]
+async fn primary_key_mutations_preserve_stored_nulls_with_defaults() {
+    use datafusion::arrow::array::{Int32Array, RecordBatch};
+    use paimon::spec::{DataType, IntType, Schema};
+
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(Arc::clone(&catalog)).await;
+    exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    let id = Identifier::new("test_db", "t");
+    let int = DataType::Int(IntType::new());
+    let schema = Schema::builder()
+        .column("id", int.clone())
+        .column("v", int)
+        .primary_key(["id"])
+        .option("primary-key.nullable", "true")
+        .option("bucket", "2")
+        .option("write-only", "true")
+        .build()
+        .unwrap();
+    catalog.create_table(&id, schema, false).await.unwrap();
+    let table = catalog.get_table(&id).await.unwrap();
+    let batch = RecordBatch::try_new(
+        paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+        vec![
+            Arc::new(Int32Array::from(vec![None, Some(42)])),
+            Arc::new(Int32Array::from(vec![1, 2])),
+        ],
+    )
+    .unwrap();
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+    writer.close().await;
+
+    // Reopen a schema whose defaults were added after the NULL key was written.
+    let mut schema = serde_json::to_value(table.schema()).unwrap();
+    schema["fields"][0]["defaultValue"] = serde_json::json!("42");
+    schema["fields"][1]["defaultValue"] = serde_json::json!("99");
+    table
+        .file_io()
+        .new_output(&table.schema_manager().schema_path(0))
+        .unwrap()
+        .write(serde_json::to_vec(&schema).unwrap().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE paimon.test_db.t SET v = NULL WHERE id IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "DELETE FROM paimon.test_db.t WHERE id IS NULL AND v IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(rows(&ctx).await, vec![(42, Some(2))]);
+}
+
+#[tokio::test]
 async fn primary_key_delete_preserves_sequence_fields_and_allows_later_upserts() {
     for (order, older, newer) in [("ascending", 99, 101), ("descending", 101, 99)] {
         let (_tmp, _catalog, ctx) = setup(&format!(
@@ -564,24 +630,39 @@ async fn primary_key_delete_rejects_extended_syntax() {
     let (_tmp, catalog, ctx) = setup("").await;
     exec(&ctx, "INSERT INTO paimon.test_db.t VALUES (1, 10)").await;
     let before = snapshot(&catalog).await;
-    for suffix in [
-        "RETURNING id",
-        "USING paimon.test_db.t other WHERE t.id = other.id",
-        "ORDER BY id LIMIT 1",
-        "LIMIT 1",
-        "JOIN paimon.test_db.t other ON t.id = other.id",
-        ", paimon.test_db.t",
-        "TABLESAMPLE BERNOULLI (50)",
-        "OUTPUT deleted.id",
-        "()",
-        "WITH (NOLOCK)",
-        "WITH ORDINALITY",
-        "PARTITION (p0)",
+    for (suffix, error) in [
+        ("RETURNING id", "RETURNING is not supported in DELETE"),
+        (
+            "USING paimon.test_db.t other WHERE t.id = other.id",
+            "DELETE ... USING is not supported",
+        ),
+        ("ORDER BY id LIMIT 1", "optional WHERE"),
+        ("LIMIT 1", "optional WHERE"),
+        (
+            "JOIN paimon.test_db.t other ON t.id = other.id",
+            "DELETE ... JOIN is not supported",
+        ),
+        (
+            ", paimon.test_db.t",
+            "DELETE requires a single target table",
+        ),
+        (
+            "TABLESAMPLE BERNOULLI (50)",
+            "DELETE with TABLESAMPLE or PARTITION is not supported",
+        ),
+        ("OUTPUT deleted.id", "OUTPUT is not supported in DELETE"),
+        ("()", "DELETE on table functions is not supported"),
+        ("WITH (NOLOCK)", "optional WHERE"),
+        ("WITH ORDINALITY", "optional WHERE"),
+        (
+            "PARTITION (p0)",
+            "DELETE with TABLESAMPLE or PARTITION is not supported",
+        ),
     ] {
         assert_sql_error(
             &ctx,
             &format!("DELETE FROM paimon.test_db.t {suffix}"),
-            "optional WHERE",
+            error,
         )
         .await;
         assert_eq!(snapshot(&catalog).await, before, "{suffix}");

@@ -17,12 +17,14 @@
 
 use crate::common::options::{parse_memory_size, CatalogOptions};
 use crate::error::*;
+use crate::fm_index::FMIndexCache;
 use lru::LruCache;
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -30,10 +32,11 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use opendal::raw::{new_std_io_error, normalize_path, normalize_root};
-use opendal::Operator;
+use opendal::{Buffer, Operator};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
@@ -125,6 +128,7 @@ pub struct FileIO {
     cache: Option<Arc<LocalCache>>,
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
     blob_index_cache: Arc<BlobIndexCacheContext>,
+    pub(crate) fm_index_cache: Arc<FMIndexCache>,
 }
 
 pub(crate) const DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_BYTES: usize = 50 * 1024 * 1024;
@@ -409,6 +413,7 @@ impl BlobIndexCacheContext {
 pub(crate) struct FileIOCacheContext {
     file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
     blob_index_cache: Arc<BlobIndexCacheContext>,
+    fm_index_cache: Arc<FMIndexCache>,
 }
 
 impl FileIOCacheContext {
@@ -416,6 +421,7 @@ impl FileIOCacheContext {
         Ok(Self {
             file_format_metadata_cache: FileFormatMetadataCacheContext::from_props(props)?,
             blob_index_cache: BlobIndexCacheContext::from_props(props)?,
+            fm_index_cache: Arc::default(),
         })
     }
 }
@@ -491,6 +497,7 @@ impl FileIO {
         FileIOCacheContext {
             file_format_metadata_cache: self.file_format_metadata_cache(),
             blob_index_cache: self.blob_index_cache(),
+            fm_index_cache: Arc::clone(&self.fm_index_cache),
         }
     }
 
@@ -846,6 +853,25 @@ impl FileIO {
                 format!("Failed to check existence of '{path}'"),
             )
         })
+    }
+
+    /// Check for a regular file, without accepting a directory at the same path.
+    pub(crate) async fn exists_file(&self, path: &str) -> Result<bool> {
+        let (op, relative_path) = match &self.backend {
+            FileIOBackend::Storage(storage) => {
+                let (op, relative_path) = storage.create_for_file_stat(path)?;
+                (op, relative_path.into_owned())
+            }
+            FileIOBackend::Provider(_) => self.create(path).await?,
+        };
+        match op.stat(&relative_path).await {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::from_opendal_with_context(
+                error,
+                format!("Failed to check file existence of '{path}'"),
+            )),
+        }
     }
 
     /// Check if a directory exists.
@@ -1276,6 +1302,7 @@ pub struct FileIOBuilder {
     cache: Option<Option<Arc<LocalCache>>>,
     file_format_metadata_cache: Option<Arc<FileFormatMetadataCacheContext>>,
     blob_index_cache: Option<Arc<BlobIndexCacheContext>>,
+    fm_index_cache: Option<Arc<FMIndexCache>>,
     operator: Option<Operator>,
     provider: Option<Arc<dyn FileIOProvider>>,
 }
@@ -1288,6 +1315,7 @@ impl FileIOBuilder {
             cache: None,
             file_format_metadata_cache: None,
             blob_index_cache: None,
+            fm_index_cache: None,
             operator: None,
             provider: None,
         }
@@ -1358,6 +1386,7 @@ impl FileIOBuilder {
     pub(crate) fn with_cache_context(mut self, cache: FileIOCacheContext) -> Self {
         self.file_format_metadata_cache = Some(cache.file_format_metadata_cache);
         self.blob_index_cache = Some(cache.blob_index_cache);
+        self.fm_index_cache = Some(cache.fm_index_cache);
         self
     }
 
@@ -1379,6 +1408,7 @@ impl FileIOBuilder {
             .clone()
             .map(Ok)
             .unwrap_or_else(|| BlobIndexCacheContext::from_props(&self.props))?;
+        let fm_index_cache = self.fm_index_cache.take().unwrap_or_default();
         let backend = if let Some(provider) = self.provider.take() {
             if self.operator.is_some() {
                 return Err(Error::ConfigInvalid {
@@ -1395,6 +1425,7 @@ impl FileIOBuilder {
             cache,
             file_format_metadata_cache,
             blob_index_cache,
+            fm_index_cache,
         })
     }
 }
@@ -1454,6 +1485,7 @@ enum InputFileReader {
     },
     Cached {
         reader: CachedFileReader,
+        source: opendal::Reader,
         cache_key: String,
         file_format_metadata_cache: Arc<FileFormatMetadataCacheContext>,
         blob_index_cache: Arc<BlobIndexCacheContext>,
@@ -1508,9 +1540,17 @@ impl FileRead for InputFileReader {
     }
 }
 
+const FILE_WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
 #[async_trait::async_trait]
 pub trait FileWrite: Send + Unpin + 'static {
     async fn write(&mut self, bs: Bytes) -> crate::Result<()>;
+
+    /// Write a borrowed slice. Outputs that buffer beyond this call can take
+    /// ownership of a copy of the slice through the default implementation.
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
+        self.write(Bytes::copy_from_slice(bytes))
+    }
 
     /// Drain stream-level buffering without closing or publishing the file.
     /// Writers whose `write` already drains their stream need no extra work.
@@ -1543,61 +1583,177 @@ struct CacheInvalidatingWriter {
 /// OpenDAL's local position writer retains its last write until close. Use a
 /// flushable stream for the built-in local filesystem only; custom operators
 /// and providers must continue to execute their own storage implementations.
-struct LocalFileWriter(tokio::io::BufWriter<tokio::fs::File>);
+struct LocalFileWriter {
+    path: PathBuf,
+    state: LocalFileWriteState,
+    staged: Vec<Bytes>,
+    staged_bytes: usize,
+    buffer_capacity: usize,
+}
+
+enum LocalFileWriteState {
+    Unopened,
+    Opening(BoxFuture<'static, std::io::Result<tokio::fs::File>>),
+    Open {
+        file: tokio::io::BufWriter<tokio::fs::File>,
+        pending: Buffer,
+    },
+    Closed,
+}
 
 impl LocalFileWriter {
-    async fn new(op: &Operator, relative_path: &str) -> crate::Result<Self> {
+    fn new(op: &Operator, relative_path: &str, buffer_capacity: usize) -> crate::Result<Self> {
+        use std::path::{Component, Path};
+
         let relative_path = normalize_path(relative_path);
-        let relative = std::path::Path::new(relative_path.trim_end_matches('/'));
-        if relative
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
+        if relative_path.ends_with('/') {
             return Err(opendal::Error::new(
-                opendal::ErrorKind::NotFound,
-                "path escapes the configured root via `..`",
+                opendal::ErrorKind::IsADirectory,
+                "write path is a directory",
             )
             .into());
         }
-        let path = std::path::Path::new(&op.info().root()).join(relative);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+        let relative = Path::new(&relative_path);
+        if relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::NotFound,
+                "path escapes the configured root",
+            )
+            .into());
+        }
+        Ok(Self {
+            path: Path::new(&op.info().root()).join(relative),
+            state: LocalFileWriteState::Unopened,
+            staged: Vec::new(),
+            staged_bytes: 0,
+            buffer_capacity,
+        })
+    }
+
+    async fn open_and_drain(
+        &mut self,
+    ) -> crate::Result<&mut tokio::io::BufWriter<tokio::fs::File>> {
+        if matches!(self.state, LocalFileWriteState::Unopened) {
+            let path = self.path.clone();
+            // Retain the in-flight open if a caller cancels the drain and later retries.
+            self.state = LocalFileWriteState::Opening(Box::pin(async move {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(path)
+                    .await
+            }));
+        }
+        if let LocalFileWriteState::Opening(open) = &mut self.state {
+            self.state = match open.await {
+                Ok(file) => {
+                    self.staged_bytes = 0;
+                    LocalFileWriteState::Open {
+                        file: tokio::io::BufWriter::with_capacity(self.buffer_capacity, file),
+                        pending: std::mem::take(&mut self.staged).into(),
+                    }
+                }
+                Err(error) => {
+                    self.state = LocalFileWriteState::Unopened;
+                    return Err(new_std_io_error(error).into());
+                }
+            };
+        }
+        let LocalFileWriteState::Open { file, pending } = &mut self.state else {
+            return Err(new_std_io_error(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "local BLOB writer is closed",
+            ))
+            .into());
+        };
+        if !pending.is_empty() {
+            // The buffer advances after each write so a resumed drain keeps its position.
+            file.get_mut()
+                .write_all_buf(pending)
+                .await
+                .map_err(new_std_io_error)?;
+            *pending = Buffer::default();
+        }
+        Ok(file)
+    }
+
+    fn can_stage(&self, length: usize) -> bool {
+        // Keep a full chunk staged until the next nonempty write, like OpenDAL.
+        matches!(self.state, LocalFileWriteState::Unopened)
+            && length <= FILE_WRITE_CHUNK_SIZE - self.staged_bytes
+    }
+
+    fn stage(&mut self, bytes: Bytes) {
+        if !bytes.is_empty() {
+            self.staged_bytes += bytes.len();
+            self.staged.push(bytes);
+        }
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        if !bytes.is_empty() {
+            self.open_and_drain()
+                .await?
+                .write_all(bytes)
                 .await
                 .map_err(new_std_io_error)?;
         }
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .await
-            .map_err(new_std_io_error)?;
-        Ok(Self(tokio::io::BufWriter::with_capacity(
-            8 * 1024 * 1024,
-            file,
-        )))
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl FileWrite for LocalFileWriter {
     async fn write(&mut self, bytes: Bytes) -> crate::Result<()> {
-        self.0.write_all(&bytes).await.map_err(new_std_io_error)?;
-        Ok(())
+        if self.can_stage(bytes.len()) {
+            self.stage(bytes);
+            Ok(())
+        } else {
+            self.write_bytes(&bytes).await
+        }
+    }
+
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
+        Box::pin(async move {
+            if self.can_stage(bytes.len()) {
+                self.stage(Bytes::copy_from_slice(bytes));
+                Ok(())
+            } else {
+                self.write_bytes(bytes).await
+            }
+        })
     }
 
     async fn flush(&mut self) -> crate::Result<()> {
-        self.0.flush().await.map_err(new_std_io_error)?;
+        if matches!(self.state, LocalFileWriteState::Closed)
+            || matches!(self.state, LocalFileWriteState::Unopened) && self.staged.is_empty()
+        {
+            return Ok(());
+        }
+        self.open_and_drain()
+            .await?
+            .flush()
+            .await
+            .map_err(new_std_io_error)?;
         Ok(())
     }
 
     async fn close(&mut self) -> crate::Result<()> {
-        self.flush().await?;
-        self.0
-            .get_ref()
-            .sync_all()
-            .await
-            .map_err(new_std_io_error)?;
+        if !matches!(self.state, LocalFileWriteState::Closed) {
+            let file = self.open_and_drain().await?;
+            file.flush().await.map_err(new_std_io_error)?;
+            file.get_ref().sync_all().await.map_err(new_std_io_error)?;
+            self.state = LocalFileWriteState::Closed;
+        }
         Ok(())
     }
 }
@@ -1620,7 +1776,7 @@ impl FileWrite for FlushableFileWriter {
         }
         self.pending_bytes += bytes.len();
         self.pending.push(bytes);
-        if self.pending_bytes >= 8 * 1024 * 1024 {
+        if self.pending_bytes >= FILE_WRITE_CHUNK_SIZE {
             self.flush().await?;
         }
         Ok(())
@@ -1647,6 +1803,10 @@ impl FileWrite for FlushableFileWriter {
 impl FileWrite for CacheInvalidatingWriter {
     async fn write(&mut self, bs: Bytes) -> crate::Result<()> {
         self.delegate.write(bs).await
+    }
+
+    fn write_slice<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, crate::Result<()>> {
+        self.delegate.write_slice(bytes)
     }
 
     async fn flush(&mut self) -> crate::Result<()> {
@@ -1834,7 +1994,46 @@ impl InputFile {
         self.reader_with_size_hint(Some(size)).await
     }
 
-    async fn reader_with_size_hint(&self, size: Option<u64>) -> crate::Result<impl FileRead> {
+    /// Read up to `max_len` bytes from the start of an immutable file.
+    /// On a cache miss, the cache entry covers only the prefix.
+    pub(crate) async fn read_prefix_with_cache(
+        &self,
+        size: u64,
+        max_len: u64,
+    ) -> crate::Result<Bytes> {
+        let length = size.min(max_len);
+        match self.reader_with_size_hint(Some(size)).await? {
+            InputFileReader::Direct { reader, .. } => FileRead::read(&reader, 0..length).await,
+            InputFileReader::Cached { reader, .. } => reader.read_prefix(length).await,
+        }
+    }
+
+    /// Read a range and return the size reported by storage, if present.
+    /// Reuse cached bytes when available. On a miss, read just the range and leave the cache alone.
+    pub(crate) async fn read_range_with_reported_size(
+        &self,
+        range: Range<u64>,
+        size_hint: u64,
+    ) -> crate::Result<(Bytes, Option<u64>)> {
+        let reader = self.reader_with_size_hint(Some(size_hint)).await?;
+        let source = match &reader {
+            InputFileReader::Direct { reader, .. } => reader,
+            InputFileReader::Cached { reader, source, .. } => {
+                if let Some(bytes) = reader.read_cached_range(range.clone()).await {
+                    return Ok((bytes, None));
+                }
+                source
+            }
+        };
+        let bytes = FileRead::read(source, range).await?;
+        let reported_size = source
+            .metadata()
+            .filter(|meta| meta.is_file())
+            .map(opendal::Metadata::content_length);
+        Ok((bytes, reported_size))
+    }
+
+    async fn reader_with_size_hint(&self, size: Option<u64>) -> crate::Result<InputFileReader> {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let cache_key = cache_path.as_ref().map(|path| {
             if op.info().scheme() == "memory" {
@@ -1867,12 +2066,13 @@ impl InputFile {
         };
         Ok(InputFileReader::Cached {
             reader: CachedFileReader::new_with_token(
-                Arc::new(reader),
+                Arc::new(reader.clone()),
                 cache_path.as_str(),
                 size,
                 cache.clone(),
                 read_token,
             ),
+            source: reader,
             cache_key: cache_key.unwrap(),
             file_format_metadata_cache: Arc::clone(&self.file_format_metadata_cache),
             blob_index_cache: Arc::clone(&self.blob_index_cache),
@@ -1920,27 +2120,44 @@ impl OutputFile {
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
         let writer: Box<dyn FileWrite> = Box::new(
             op.writer_with(&relative_path)
-                .chunk(8 * 1024 * 1024)
+                .chunk(FILE_WRITE_CHUNK_SIZE)
                 .await?,
         );
         Ok(self.with_cache_invalidation(writer, cache_path))
     }
 
-    /// A stream-level flush is needed by BlobConsumer. Keep the ordinary
-    /// bulk output path unchanged; do not install OpenDAL's fixed-size chunk
-    /// queue here because it cannot drain a partial chunk before close.
-    pub(crate) async fn flushable_writer(&self) -> crate::Result<Box<dyn FileWrite>> {
+    /// Built-in local files can consume borrowed BLOB slices directly. A BLOB
+    /// consumer needs a stream that can drain a partial chunk before close.
+    pub(crate) async fn blob_writer(
+        &self,
+        require_flush: bool,
+    ) -> crate::Result<Box<dyn FileWrite>> {
+        let local = matches!(self.source, FileSource::Static { local_fs: true, .. });
+        if !local && !require_flush {
+            return self.writer().await;
+        }
         let (op, relative_path, cache_path) = self.source.resolve(&self.path).await?;
-        let writer: Box<dyn FileWrite> =
-            if matches!(self.source, FileSource::Static { local_fs: true, .. }) {
-                Box::new(LocalFileWriter::new(&op, &relative_path).await?)
+        let writer: Box<dyn FileWrite> = if local {
+            // Once open, batch small payloads with their record framing.
+            // Larger payload slices can bypass the buffer.
+            let capacity = if require_flush {
+                FILE_WRITE_CHUNK_SIZE
             } else {
-                Box::new(FlushableFileWriter {
-                    delegate: op.writer(&relative_path).await?,
-                    pending: Vec::new(),
-                    pending_bytes: 0,
-                })
+                256 * 1024
             };
+            let mut writer = LocalFileWriter::new(&op, &relative_path, capacity)?;
+            if require_flush {
+                // A consumer can receive a descriptor before it requests a flush.
+                writer.open_and_drain().await?;
+            }
+            Box::new(writer)
+        } else {
+            Box::new(FlushableFileWriter {
+                delegate: op.writer(&relative_path).await?,
+                pending: Vec::new(),
+                pending_bytes: 0,
+            })
+        };
         Ok(self.with_cache_invalidation(writer, cache_path))
     }
 
@@ -2180,6 +2397,59 @@ mod file_action_test {
     }
 
     #[tokio::test]
+    async fn test_range_reports_live_object_size_only_on_storage_reads() {
+        let io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
+            .build()
+            .unwrap();
+        let path = "memory:/range-object-size/snapshot-1";
+        let bytes = Bytes::from_static(b"abcdefgh");
+        io.new_output(path)
+            .unwrap()
+            .write(bytes.clone())
+            .await
+            .unwrap();
+        let input = io.new_input(path).unwrap();
+        for _ in 0..2 {
+            let (prefix, object_size) =
+                input.read_range_with_reported_size(0..3, 12).await.unwrap();
+            assert_eq!(prefix, bytes.slice(..3));
+            assert_eq!(object_size, Some(8), "range misses must not fill the cache");
+        }
+
+        // Warm all blocks before checking the cache hit with a fresh reader.
+        assert_eq!(input.read().await.unwrap(), bytes);
+        let (prefix, object_size) = input.read_range_with_reported_size(2..6, 12).await.unwrap();
+        assert_eq!(prefix, bytes.slice(2..6));
+        assert_eq!(object_size, None);
+    }
+
+    #[tokio::test]
+    async fn test_cached_prefix_obeys_file_invalidation() {
+        let io = FileIOBuilder::new("memory")
+            .with_prop(CatalogOptions::LOCAL_CACHE_ENABLED, "true")
+            .with_prop(CatalogOptions::LOCAL_CACHE_BLOCK_SIZE, "4")
+            .build()
+            .unwrap();
+        let path = "memory:/cached-prefix/snapshot-1";
+        let input = io.new_input(path).unwrap();
+        for bytes in [b"abcdefgh", b"12345678"] {
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(bytes))
+                .await
+                .unwrap();
+            let prefix = input.read_prefix_with_cache(8, 3).await.unwrap();
+            assert_eq!(prefix.as_ref(), &bytes[..3]);
+            let (exact, reported_size) =
+                input.read_range_with_reported_size(0..3, 8).await.unwrap();
+            assert_eq!(exact, prefix);
+            assert_eq!(reported_size, Some(8));
+        }
+    }
+
+    #[tokio::test]
     async fn test_known_size_shared_reader_preserves_invalidation() {
         use crate::common::Options;
         use crate::io::cache::LocalCacheConfig;
@@ -2247,6 +2517,24 @@ mod file_action_test {
         assert_eq!(status.size, 11);
 
         file_io.delete_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_exists_file_rejects_directories_and_missing_paths() {
+        let directory = tempdir().unwrap();
+        let io = FileIOBuilder::new("file").build().unwrap();
+        let path = directory.path().join("empty");
+        fs::write(&path, []).unwrap();
+        assert!(io.exists_file(path.to_str().unwrap()).await.unwrap());
+        assert!(!io
+            .exists_file(directory.path().to_str().unwrap())
+            .await
+            .unwrap());
+        assert!(io.exists(directory.path().to_str().unwrap()).await.unwrap());
+        assert!(!io
+            .exists_file(directory.path().join("missing").to_str().unwrap())
+            .await
+            .unwrap());
     }
 
     async fn common_test_exists(file_io: &FileIO, path: &str) {
@@ -2865,8 +3153,92 @@ mod input_output_test {
     }
 
     #[tokio::test]
+    async fn test_local_blob_writer_rejects_directory_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.blob");
+        let io = setup_fs_file_io();
+        let output = io
+            .new_output(&format!("{}/", path.to_string_lossy()))
+            .unwrap();
+
+        assert!(output.writer().await.is_err());
+        assert!(output.blob_writer(false).await.is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_local_blob_writer_defers_open_until_drain_or_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let io = setup_fs_file_io();
+        let path = directory.path().join("buffered.blob");
+        let mut writer = io
+            .new_output(path.to_str().unwrap())
+            .unwrap()
+            .blob_writer(false)
+            .await
+            .unwrap();
+
+        writer.flush().await.unwrap();
+        assert!(!path.exists());
+
+        let prefix = vec![1; 16 * 1024];
+        writer.write_slice(&prefix).await.unwrap();
+        assert!(!path.exists());
+
+        let remaining = 8 * 1024 * 1024 - prefix.len();
+        writer.write(Bytes::from(vec![2; remaining])).await.unwrap();
+        assert!(!path.exists());
+        writer.write_slice(b"tail").await.unwrap();
+        assert!(path.is_file());
+        writer.close().await.unwrap();
+
+        let contents = std::fs::read(path).unwrap();
+        assert_eq!(&contents[..prefix.len()], &prefix);
+        let (middle, tail) = contents[prefix.len()..].split_at(remaining);
+        assert!(middle.iter().all(|&byte| byte == 2));
+        assert_eq!(tail, b"tail");
+
+        for payload in [b"".as_slice(), b"small"] {
+            let path = directory
+                .path()
+                .join(format!("close-{}.blob", payload.len()));
+            let mut writer = io
+                .new_output(path.to_str().unwrap())
+                .unwrap()
+                .blob_writer(false)
+                .await
+                .unwrap();
+            writer.write_slice(payload).await.unwrap();
+            assert!(!path.exists());
+            writer.close().await.unwrap();
+            writer.close().await.unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), payload);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_blob_writer_keeps_buffer_after_open_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("output");
+        std::fs::write(&parent, b"blocking directory creation").unwrap();
+        let path = parent.join("retry.blob");
+        let io = setup_fs_file_io();
+        let output = io.new_output(path.to_str().unwrap()).unwrap();
+        assert!(output.blob_writer(true).await.is_err());
+        let mut writer = output.blob_writer(false).await.unwrap();
+
+        writer.write_slice(b"before").await.unwrap();
+        assert!(writer.flush().await.is_err());
+        std::fs::remove_file(parent).unwrap();
+        writer.flush().await.unwrap();
+        writer.write_slice(b"after").await.unwrap();
+        writer.close().await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"beforeafter");
+    }
+
+    #[tokio::test]
     async fn test_flushable_local_output_drains_before_close_and_invalidates_cache() {
-        for cached in [false, true] {
+        for (cached, require_flush) in [(false, false), (true, false), (true, true)] {
             let directory = tempfile::tempdir().unwrap();
             let io = if cached {
                 setup_cached_fs_file_io(&directory.path().join("cache"))
@@ -2884,11 +3256,14 @@ mod input_output_test {
             let mut writer = io
                 .new_output(&path)
                 .unwrap()
-                .flushable_writer()
+                .blob_writer(require_flush)
                 .await
                 .unwrap();
             writer.write(Bytes::new()).await.unwrap();
             writer.write(Bytes::from_static(b"first")).await.unwrap();
+            if !require_flush {
+                assert_eq!(std::fs::read(&path).unwrap(), b"stale payload");
+            }
             writer.flush().await.unwrap();
             assert_eq!(input.read().await.unwrap().as_ref(), b"first");
             writer.write(Bytes::new()).await.unwrap();
@@ -3273,6 +3648,20 @@ mod input_output_test {
     async fn test_input_file_partial_read_memory() {
         let file_io = setup_memory_file_io();
         common_test_input_file_partial_read(&file_io, "memory:/test_file_part_read_mem").await;
+    }
+
+    #[test]
+    fn test_fm_index_cache_is_scoped_to_file_io_context() {
+        let first = setup_memory_file_io();
+        let sibling = FileIOBuilder::new("memory")
+            .with_cache_context(first.cache_context())
+            .build()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.fm_index_cache, &sibling.fm_index_cache));
+        assert!(!Arc::ptr_eq(
+            &first.fm_index_cache,
+            &setup_memory_file_io().fm_index_cache
+        ));
     }
 
     #[tokio::test]
@@ -3869,13 +4258,17 @@ mod input_output_test {
                     .unwrap()
                     .with_file_block_cache(cache.clone(), 64, "meta")
                     .unwrap();
+                let input = reader_io.new_input(&location).unwrap();
                 assert_eq!(
-                    reader_io
-                        .new_input(&location)
-                        .unwrap()
-                        .read()
+                    input
+                        .read_prefix_with_cache(b"old metadata".len() as u64, 3)
                         .await
                         .unwrap(),
+                    Bytes::from_static(b"old")
+                );
+                assert!(cache.0.lock().unwrap().is_empty());
+                assert_eq!(
+                    input.read().await.unwrap(),
                     Bytes::from_static(b"old metadata")
                 );
                 assert_eq!(cache.0.lock().unwrap().len(), 1);

@@ -17,10 +17,13 @@
 
 //! SQL context integration tests for paimon-datafusion.
 
+mod common;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use common::{create_sql_context, create_test_env};
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::catalog::CatalogProvider;
 use datafusion::datasource::MemTable;
@@ -32,24 +35,9 @@ use paimon::spec::{
     VarCharType, VectorType,
 };
 use paimon::table::{BranchManager, SnapshotManager, TagManager};
-use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
+use paimon::{Catalog, FileSystemCatalog};
 use paimon_datafusion::{PaimonCatalogProvider, SQLContext};
 use tempfile::TempDir;
-
-fn create_test_env() -> (TempDir, Arc<FileSystemCatalog>) {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let warehouse = format!("file://{}", temp_dir.path().display());
-    let mut options = Options::new();
-    options.set(CatalogOptions::WAREHOUSE, warehouse);
-    let catalog = FileSystemCatalog::new(options).expect("Failed to create catalog");
-    (temp_dir, Arc::new(catalog))
-}
-
-async fn create_sql_context(catalog: Arc<FileSystemCatalog>) -> SQLContext {
-    let mut ctx = SQLContext::new();
-    ctx.register_catalog("paimon", catalog).await.unwrap();
-    ctx
-}
 
 struct MetadataListingCatalog {
     get_table_calls: AtomicUsize,
@@ -1211,6 +1199,64 @@ async fn test_alter_and_partition_overwrite_reject_shadowed_temporary_targets() 
 }
 
 #[tokio::test]
+async fn test_partition_overwrite_rejects_unsupported_clauses_before_writing() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog).await;
+    ctx.sql("CREATE TABLE t (id INT, pt INT) PARTITIONED BY (pt)")
+        .await
+        .unwrap();
+    ctx.sql("INSERT INTO t VALUES (1, 1), (2, 2)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    for (sql, error) in [
+        (
+            "INSERT OVERWRITE t PARTITION (pt = 1) SELECT 7 RETURNING id",
+            "RETURNING is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (pt = 1) OUTPUT inserted.id SELECT 7",
+            "OUTPUT is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (pt = 1) VALUES (7) ON CONFLICT DO NOTHING",
+            "ON CONFLICT is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT IGNORE OVERWRITE t PARTITION (pt = 1) VALUES (7)",
+            "IGNORE is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (pt = 1) VALUES (7) ON DUPLICATE KEY UPDATE id = 8",
+            "ON DUPLICATE KEY UPDATE is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "INSERT OR IGNORE OVERWRITE t PARTITION (pt = 1) VALUES (7)",
+            "OR conflict clause is not supported in INSERT OVERWRITE PARTITION",
+        ),
+        (
+            "REPLACE OVERWRITE t PARTITION (pt = 1) VALUES (7)",
+            "REPLACE is not supported in INSERT OVERWRITE PARTITION",
+        ),
+    ] {
+        assert_sql_error_contains(&ctx, sql, error).await;
+        assert_eq!(
+            collect_ids(&ctx, "SELECT id FROM t WHERE pt = 1").await,
+            [1],
+            "{sql}"
+        );
+        assert_eq!(
+            collect_ids(&ctx, "SELECT id FROM t WHERE pt = 2").await,
+            [2],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_scoped_show_accepts_information_schema() {
     let (_tmp, catalog) = create_test_env();
     let ctx = create_sql_context(catalog).await;
@@ -1793,6 +1839,38 @@ async fn test_drop_table_resolves_each_catalog() {
 }
 
 // ======================= ALTER TABLE =======================
+
+#[tokio::test]
+async fn test_create_and_alter_reject_blank_column_names() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    ctx.sql("CREATE DATABASE paimon.blank_names").await.unwrap();
+
+    let expected = "Field names must contain at least one non-whitespace character";
+    for (table, column) in [("empty_name", ""), ("space_name", " ")] {
+        let sql = format!(
+            "CREATE TABLE paimon.blank_names.{table} (id INT, \"{column}\" INT, PRIMARY KEY (id)) \
+             WITH ('bucket'='1', 'merge-engine'='partial-update')"
+        );
+        assert_sql_error_contains(&ctx, &sql, expected).await;
+        assert!(catalog.list_tables("blank_names").await.unwrap().is_empty());
+    }
+
+    ctx.sql("CREATE TABLE paimon.blank_names.t (id INT, amount INT)")
+        .await
+        .unwrap();
+    let identifier = Identifier::new("blank_names", "t");
+    let original = catalog.get_table(&identifier).await.unwrap();
+
+    for sql in [
+        "ALTER TABLE paimon.blank_names.t ADD COLUMN \"\" INT",
+        "ALTER TABLE paimon.blank_names.t RENAME COLUMN amount TO \" \"",
+    ] {
+        assert_sql_error_contains(&ctx, sql, expected).await;
+        let reopened = catalog.get_table(&identifier).await.unwrap();
+        assert_eq!(reopened.schema(), original.schema());
+    }
+}
 
 #[tokio::test]
 async fn test_alter_table_add_column() {
@@ -3971,6 +4049,50 @@ async fn test_vector_sql_rejects_invalid_types() {
         assert!(err.to_string().contains(reason), "{sql}: {err}");
         assert!(catalog.list_tables("default").await.unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn generated_column_ddl_preserves_the_catalog_schema() {
+    let (tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    ctx.sql("CREATE SCHEMA paimon.test_db").await.unwrap();
+    ctx.sql("CREATE TABLE test_db.events (event_time DATE, event_year INT)")
+        .await
+        .unwrap();
+    common::set_stored_generation_expression(
+        &tmp.path().join("test_db.db/events/schema/schema-0"),
+        "event_year",
+        "YEAR(event_time)",
+    );
+
+    for sql in [
+        "CREATE TABLE test_db.events_copy (source INT, label STRING GENERATED ALWAYS AS (source))",
+        "CREATE TEMPORARY TABLE temp_events (source INT, label STRING GENERATED ALWAYS AS (source))",
+        "ALTER TABLE test_db.events ADD COLUMN year2 INT GENERATED ALWAYS AS (YEAR(event_time))",
+        "SHOW CREATE TABLE test_db.events",
+    ] {
+        let error = ctx.sql(sql).await.unwrap_err();
+        assert!(
+            error.to_string().contains("generated column"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(catalog.list_tables("test_db").await.unwrap(), ["events"]);
+    let table = catalog
+        .get_table(&Identifier::new("test_db", "events"))
+        .await
+        .unwrap();
+    assert_eq!(table.schema().id(), 0);
+    assert_eq!(
+        table.schema().fields()[1].generation_expression(),
+        Some("YEAR(event_time)")
+    );
+    ctx.sql("SELECT event_year FROM test_db.events")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

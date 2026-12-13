@@ -35,7 +35,7 @@ use crate::spec::{
     BooleanType, DataType, DecimalType, IntType, Schema, TableSchema, VarBinaryType, VarCharType,
 };
 
-fn table(io: FileIO, location: &str, partitioned: bool, options: &[(&str, &str)]) -> Table {
+fn format_table_schema(partitioned: bool, options: &[(&str, &str)]) -> Schema {
     let mut builder = Schema::builder();
     if partitioned {
         builder = builder.column("dt", DataType::VarChar(VarCharType::string_type()));
@@ -50,11 +50,15 @@ fn table(io: FileIO, location: &str, partitioned: bool, options: &[(&str, &str)]
     for (key, value) in options {
         builder = builder.option(*key, *value);
     }
+    builder.build().unwrap()
+}
+
+fn table(io: FileIO, location: &str, partitioned: bool, options: &[(&str, &str)]) -> Table {
     Table::new(
         io,
         Identifier::new("default", "format_write"),
         location.to_string(),
-        TableSchema::new(0, &builder.build().unwrap()),
+        TableSchema::new(0, &format_table_schema(partitioned, options)),
         None,
     )
 }
@@ -227,6 +231,48 @@ async fn append_partitioned_table_writes_data_without_partition_column() {
     assert_eq!(ids(&table).await, [1, 2, 3]);
     assert_eq!(visible_files(&table, "dt=a").await.len(), 1);
     assert_eq!(visible_files(&table, "dt=b").await.len(), 1);
+}
+
+#[cfg(all(feature = "storage-fs", not(windows)))]
+#[tokio::test]
+async fn partitioned_format_table_reads_through_local_file_uri() {
+    use crate::catalog::{Catalog, FileSystemCatalog};
+    use crate::{CatalogOptions, Options};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().to_str().unwrap();
+    let open_catalog = |warehouse: &str| {
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, warehouse);
+        FileSystemCatalog::new(options).unwrap()
+    };
+    let catalog = open_catalog(path);
+    catalog
+        .create_database("demo", false, HashMap::new())
+        .await
+        .unwrap();
+    let identifier = Identifier::new("demo", "data");
+    catalog
+        .create_table(&identifier, format_table_schema(true, &[]), false)
+        .await
+        .unwrap();
+    let table = catalog.get_table(&identifier).await.unwrap();
+    append(&table, &batch(&[("a", 1), ("b", 2)])).await;
+
+    for uri in [
+        format!("file://{path}"),
+        format!("file:{path}"),
+        path.to_string(),
+    ] {
+        for suffix in ["", "/"] {
+            let warehouse = format!("{uri}{suffix}");
+            let table = open_catalog(&warehouse)
+                .get_table(&identifier)
+                .await
+                .unwrap();
+            assert_eq!(ids(&table).await, [1, 2], "warehouse {warehouse}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1144,6 +1190,43 @@ async fn java_format_table_formats_round_trip() {
             "format={format}"
         );
     }
+}
+
+#[tokio::test]
+async fn orc_format_table_reads_hive_empty_files_as_empty() {
+    let table = memory_table("format_orc_hive_empty", true, &[("file.format", "orc")]);
+    append(&table, &batch(&[("a", 1), ("b", 2)])).await;
+    table
+        .file_io()
+        .new_output(&format!("{}/dt=a/empty.orc", table.location()))
+        .unwrap()
+        .write(Bytes::new())
+        .await
+        .unwrap();
+    assert_eq!(ids(&table).await, [1, 2]);
+}
+
+#[tokio::test]
+async fn orc_format_table_reports_corrupt_nonempty_files() {
+    let table = memory_table("format_orc_corrupt", false, &[("file.format", "orc")]);
+    table
+        .file_io()
+        .new_output(&format!("{}/corrupt.orc", table.location()))
+        .unwrap()
+        .write(Bytes::from_static(b"invalid ORC data"))
+        .await
+        .unwrap();
+    let reader = table.new_read_builder();
+    let plan = reader.new_scan().plan().await.unwrap();
+    let error = reader
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Failed to open ORC file"));
 }
 
 #[tokio::test]

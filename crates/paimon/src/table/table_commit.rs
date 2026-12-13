@@ -24,11 +24,11 @@ use crate::io::FileIO;
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::FileKind;
 use crate::spec::{
-    bucket_path, bucket_path_under, extract_datum, java_cmp, merge_active_entries, BinaryRow,
-    BinaryRowBuilder, CommitKind, CoreOptions, DataFileMeta, DataType, Datum,
-    GlobalIndexColumnUpdateAction, IndexManifest, IndexManifestEntry, Manifest, ManifestEntry,
-    ManifestFileMeta, ManifestList, PartitionComputer, PartitionStatistics, Predicate, Snapshot,
-    EMPTY_SERIALIZED_ROW, MANIFEST_ENTRY_SCHEMA, POSTPONE_BUCKET,
+    extract_datum, java_cmp, merge_active_entries, BinaryRow, BinaryRowBuilder, CommitKind,
+    CoreOptions, DataFileMeta, DataType, Datum, GlobalIndexColumnUpdateAction, IndexManifest,
+    IndexManifestEntry, Manifest, ManifestEntry, ManifestFileMeta, ManifestList, PartitionComputer,
+    PartitionStatistics, Predicate, Snapshot, EMPTY_SERIALIZED_ROW, MANIFEST_ENTRY_SCHEMA,
+    POSTPONE_BUCKET,
 };
 use crate::table::commit_callback::{CommitCallback, CommitCallbackContext};
 use crate::table::commit_message::CommitMessage;
@@ -232,6 +232,7 @@ impl TableCommit {
             ))
         };
         let core_options = CoreOptions::new(table.schema().options());
+        let ignore_empty_commit = core_options.snapshot_ignore_empty_commit();
         let total_buckets = core_options.bucket();
         let commit_max_retries = core_options.commit_max_retries();
         let commit_timeout_ms = core_options.commit_timeout_ms();
@@ -249,7 +250,7 @@ impl TableCommit {
             snapshot_manager,
             snapshot_commit,
             commit_user,
-            ignore_empty_commit: true,
+            ignore_empty_commit,
             total_buckets,
             commit_max_retries,
             commit_timeout_ms,
@@ -1161,30 +1162,7 @@ impl TableCommit {
     }
 
     fn bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
-        let partition_keys = self.table.schema().partition_keys();
-        if partition_keys.is_empty() {
-            // An unpartitioned table's buckets sit directly under the table path,
-            // so the partition blob is never decoded — callers are free to pass an
-            // empty one.
-            return Ok(bucket_path_under(
-                &self.table.data_file_location(),
-                "",
-                bucket,
-            ));
-        }
-        let core_options = CoreOptions::new(self.table.schema().options());
-        let computer = PartitionComputer::new(
-            partition_keys,
-            self.table.schema().fields(),
-            core_options.partition_default_name(),
-            core_options.legacy_partition_name(),
-        )?;
-        bucket_path(
-            &self.table.data_file_location(),
-            Some(&computer),
-            &BinaryRow::from_serialized_bytes(partition)?,
-            bucket,
-        )
+        self.table.data_file_bucket_path(partition, bucket)
     }
 
     /// Try to commit with retries.
@@ -2281,7 +2259,7 @@ impl TableCommit {
                     });
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
-                    || check_from_snapshot.is_some()
+                    || (check_from_snapshot.is_some() && !entries.is_empty())
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let base_data_files = if detect_conflicts {
@@ -2307,7 +2285,10 @@ impl TableCommit {
                     .resolve_indexes(
                         latest_snapshot,
                         entries,
-                        IndexChanges::Direct(new_index_entries),
+                        IndexChanges::Direct {
+                            entries: new_index_entries,
+                            check_from_snapshot: *check_from_snapshot,
+                        },
                     )
                     .await?;
 
@@ -2360,6 +2341,7 @@ impl TableCommit {
                         IndexChanges::Overwrite {
                             entries: &new_index_entries,
                             partition_filter: partition_filter.as_ref(),
+                            check_from_snapshot,
                         },
                     )
                     .await?;
@@ -2744,6 +2726,10 @@ impl TableCommit {
                 Ok(snapshot) => snapshot,
                 Err(_) => return Ok(None),
             };
+            // A metadata-only overwrite can replace the base manifests with an empty delta.
+            if snapshot.commit_kind() == &CommitKind::OVERWRITE {
+                return Ok(None);
+            }
             entries.extend(
                 self.read_delta_entries(partition_filter.as_ref(), &snapshot)
                     .await?,
@@ -5343,6 +5329,42 @@ mod tests {
         let snap_manager = SnapshotManager::new(file_io.clone(), table_path.to_string());
         let snapshot = snap_manager.get_latest_snapshot().await.unwrap();
         assert!(snapshot.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_empty_append_honors_snapshot_option() {
+        let file_io = test_file_io();
+        let table_path = "memory:/test_empty_append_snapshot_option";
+        setup_dirs(&file_io, table_path).await;
+        let table = test_table_with_options(
+            &file_io,
+            table_path,
+            HashMap::from([
+                ("partition".into(), "name".into()),
+                ("snapshot.ignore-empty-commit".into(), "false".into()),
+            ]),
+        );
+        let commit = table.new_write_builder().new_commit();
+        let snapshots = table.snapshot_manager();
+
+        commit
+            .clone()
+            .with_ignore_empty_commit(true)
+            .commit(vec![])
+            .await
+            .unwrap();
+        commit.overwrite(vec![], None).await.unwrap();
+        assert!(snapshots.get_latest_snapshot().await.unwrap().is_none());
+
+        commit.commit(vec![]).await.unwrap();
+        let snapshot = snapshots
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .expect("the table option allows empty append snapshots");
+        assert_eq!(snapshot.id(), 1);
+        assert_eq!(*snapshot.commit_kind(), CommitKind::APPEND);
+        assert_eq!(snapshot.total_record_count(), Some(0));
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
+use crate::table::centroid_index::{self, Descriptor};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -30,10 +31,14 @@ pub(super) enum IndexChanges<'a> {
         active: &'a [ManifestEntry],
         prepared: Option<&'a [IndexManifestEntry]>,
     },
-    Direct(&'a [IndexManifestEntry]),
+    Direct {
+        entries: &'a [IndexManifestEntry],
+        check_from_snapshot: Option<i64>,
+    },
     Overwrite {
         entries: &'a [IndexManifestEntry],
         partition_filter: Option<&'a PartitionFilter>,
+        check_from_snapshot: Option<i64>,
     },
 }
 
@@ -105,16 +110,25 @@ impl TableCommit {
                 entries,
             });
         }
-        let (explicit, overwrite, partition_filter) = match changes {
-            IndexChanges::Direct(entries) => (entries, false, None),
+        let (explicit, overwrite, partition_filter, check_from_snapshot) = match changes {
+            IndexChanges::Direct {
+                entries,
+                check_from_snapshot,
+            } => (entries, false, None, check_from_snapshot),
             IndexChanges::Overwrite {
                 entries,
                 partition_filter,
-            } => (entries, true, partition_filter),
+                check_from_snapshot,
+            } => (entries, true, partition_filter, check_from_snapshot),
             IndexChanges::Compact { .. } => unreachable!("compaction handled above"),
         };
-        self.check_global_index_sources(latest_snapshot, data_entries, explicit)
-            .await?;
+        self.check_global_index_sources(
+            latest_snapshot,
+            data_entries,
+            explicit,
+            check_from_snapshot,
+        )
+        .await?;
         let mut updates = Cow::Borrowed(explicit);
         if !overwrite {
             let invalidated = self
@@ -182,6 +196,7 @@ impl TableCommit {
             .iter()
             .filter(|entry| entry.kind == FileKind::Delete)
             .collect::<Vec<_>>();
+        let mut retired_centroids = Vec::new();
         for deletion in deletions {
             let global_index = !matches!(
                 deletion.index_file.index_type.as_str(),
@@ -213,7 +228,12 @@ impl TableCommit {
                         source: None,
                     });
                 }
-                all.remove(position);
+                let retired = all.remove(position);
+                if domain == IndexDomain::GlobalRowIds
+                    && Descriptor::is_wrapped(&retired.index_file)
+                {
+                    retired_centroids.push(retired);
+                }
             } else if global_index {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -230,13 +250,9 @@ impl TableCommit {
             }
         }
 
-        if domain == IndexDomain::GlobalRowIds
-            && new_index_entries.iter().any(|entry| {
-                entry.kind == FileKind::Delete
-                    && crate::table::centroid_index::Descriptor::is_wrapped(&entry.index_file)
-            })
-        {
-            crate::table::centroid_index::group(all.iter())?;
+        // A missing shard can represent an unpopulated centroid. Check which entries were retired.
+        if !retired_centroids.is_empty() {
+            centroid_index::check_complete_retirement(&retired_centroids, &all)?;
         }
 
         let additions = new_index_entries
@@ -346,14 +362,20 @@ impl TableCommit {
     pub(super) fn validate_added_global_index_overlap(
         added_entries: &[IndexManifestEntry],
     ) -> Result<()> {
-        let mut added_entries = crate::table::rtree_manifest::logical_additions(added_entries)?;
-        let routers = crate::table::centroid_index::group(added_entries.iter().copied())?
+        let mut added_entries = added_entries
+            .iter()
+            .filter(|entry| entry.kind == FileKind::Add)
+            .collect::<Vec<_>>();
+        for entry in &added_entries {
+            if entry.index_file.index_type == "rtree" {
+                crate::table::rtree_manifest::file_metadata(&entry.index_file)?;
+            }
+        }
+        let routers = centroid_index::group(added_entries.iter().copied())?
             .into_iter()
             .map(|generation| generation.router)
             .collect::<Vec<_>>();
-        added_entries.retain(|entry| {
-            !crate::table::centroid_index::Descriptor::is_wrapped(&entry.index_file)
-        });
+        added_entries.retain(|entry| !Descriptor::is_wrapped(&entry.index_file));
         added_entries.extend(routers);
         for (left_index, left) in added_entries.iter().enumerate() {
             if left.kind == FileKind::Delete {

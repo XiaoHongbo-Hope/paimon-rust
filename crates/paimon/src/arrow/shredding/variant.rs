@@ -28,7 +28,7 @@ use crate::spec::{
 };
 use crate::variant::{
     build_variant_schema, cast_shredded, cast_variant_to_shredded_value,
-    infer_variant_shredding_schema, rebuild_shredded, rebuild_shredded_with_cache,
+    infer_variant_shredding_schema, rebuild_shredded, rebuild_shredded_with_borrowed_metadata,
     top_level_path_key, variant_shredding_type, GenericVariant, RebuildMetadataCache, ShreddedRow,
     ShreddedValue, VariantShreddingInferConfig, VariantShreddingInferenceSession,
     VARIANT_METADATA_FIELD_NAME, VARIANT_TYPED_VALUE_FIELD_NAME, VARIANT_VALUE_FIELD_NAME,
@@ -396,7 +396,7 @@ fn update_inferred_variant_schema(
             }
             _ => field.data_type().clone(),
         };
-        fields.push(data_field_with_type(field, data_type));
+        fields.push(field.clone().with_data_type(data_type));
     }
     Ok(RowType::new(fields))
 }
@@ -418,14 +418,9 @@ fn physical_fields_for_configured_shredding(
                     .unwrap_or_else(|| field.data_type().clone()),
                 _ => field.data_type().clone(),
             };
-            Ok(data_field_with_type(field, physical_type))
+            Ok(field.clone().with_data_type(physical_type))
         })
         .collect()
-}
-
-fn data_field_with_type(field: &DataField, data_type: DataType) -> DataField {
-    DataField::new(field.id(), field.name().to_string(), data_type)
-        .with_description(field.description().map(ToString::to_string))
 }
 
 /// Java's VariantShreddingWritePlanFactory: configuration and adaptive evidence
@@ -801,14 +796,18 @@ pub(crate) fn assemble_shredded_variant_array(array: &dyn Array) -> Result<Array
             variants.push(None);
         } else {
             let shredded =
-                struct_row_at(input, row, &row_type)?.ok_or_else(|| Error::DataInvalid {
-                    message: "Shredded Variant row is null".to_string(),
-                    source: None,
-                })?;
-            variants.push(Some(rebuild_shredded_with_cache(
+                struct_row_at_skipping(input, row, &row_type, schema.top_level_metadata_idx)?
+                    .ok_or_else(|| Error::DataInvalid {
+                        message: "Shredded Variant row is null".to_string(),
+                        source: None,
+                    })?;
+            let (metadata, dictionary_key) = variant_metadata_at(input, row)?;
+            variants.push(Some(rebuild_shredded_with_borrowed_metadata(
                 &shredded,
                 &schema,
                 &mut metadata_cache,
+                metadata,
+                dictionary_key,
             )?));
         }
     }
@@ -1045,6 +1044,10 @@ fn assemble_row_wise_variant_extraction(
         } else {
             None
         };
+        // A clipped residual has no typed_value and follows this owned-Variant
+        // fallback. Borrow its validated root once for all requested paths;
+        // GenericVariant::get_path would revalidate it for every field.
+        let variant = variant.as_ref().map(GenericVariant::as_ref).transpose()?;
         let (shredded_metadata, dictionary_key) = if shredded.is_some() {
             match variant_metadata_at(input, row) {
                 Ok((bytes, key)) => (Some(bytes), key),
@@ -1087,18 +1090,12 @@ fn assemble_row_wise_variant_extraction(
                 }
                 _ => {
                     let extracted = match &variant {
-                        Some(variant) => {
-                            variant
-                                .get_path(field_metadata.path())
-                                .and_then(|selected| {
-                                    selected.map(|value| value.to_owned_variant()).transpose()
-                                })
-                        }
+                        Some(variant) => variant.get_path(field_metadata.path()),
                         None => Ok(None),
                     };
                     match extracted {
                         Ok(Some(extracted)) => cast_variant_to_shredded_value(
-                            extracted.as_ref()?,
+                            extracted,
                             field.data_type(),
                             field_metadata.fail_on_error(),
                         )?,
@@ -1461,7 +1458,8 @@ fn is_variant_storage_array(array: &dyn Array) -> bool {
             .any(|field| field.name() == name && field.data_type() == &ArrowDataType::Binary)
     };
     (has_binary(VARIANT_VALUE_FIELD_NAME) || is_shredded_variant_array(array))
-        && has_binary(VARIANT_METADATA_FIELD_NAME)
+        && (has_binary(VARIANT_METADATA_FIELD_NAME)
+            || fields.iter().any(|field| is_dictionary_metadata(field)))
         && (!is_variant_arrow_fields(fields) || is_shredded_variant_array(array))
 }
 
@@ -2085,6 +2083,92 @@ mod tests {
             assert_eq!(first.to_json().unwrap(), original.to_json().unwrap());
             std::hint::black_box(assembled);
         }
+
+        // Eight wide dictionaries fit the rebuild cache on the compact path.
+        // Rotating them exposes repeated parsing if per-key indexing pushes
+        // their combined size over the cache budget.
+        let populated = (0..1_501)
+            .map(|index| format!("\"field_{index:04}\":0"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let expected = GenericVariant::parse_json(&format!("{{{populated}}}")).unwrap();
+        let sources = (0..8)
+            .map(|dictionary| {
+                let extra = (0..8_000)
+                    .map(|index| format!("\"wide_dict_{dictionary:02}_key_{index:05}\":0"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let wide = GenericVariant::parse_json(&format!("{{{populated},{extra}}}")).unwrap();
+                GenericVariant::from_parts(expected.value().to_vec(), wide.metadata().to_vec())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let input =
+            variant_array((0..64).map(|row| Some(sources[row % 8].clone())).collect()).unwrap();
+        let shredded = shred_variant_array(input.as_ref(), &physical).unwrap();
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let assembled = assemble_shredded_variant_array(shredded.as_ref()).unwrap();
+            eprintln!(
+                "64 rows x 8 rotating 9501-key dictionaries: {:?}",
+                start.elapsed()
+            );
+            let first = variant_from_array(assembled.as_ref(), 0).unwrap().unwrap();
+            assert_eq!(first.to_json().unwrap(), expected.to_json().unwrap());
+            std::hint::black_box(assembled);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual wide-dictionary compact rebuild benchmark"]
+    fn benchmark_wide_compact_residual_rebuild() {
+        let configured = DataType::Row(RowType::new(vec![DataField::new(
+            7,
+            "age".to_string(),
+            DataType::BigInt(BigIntType::new()),
+        )]));
+        let physical = variant_shredding_type(&configured).unwrap();
+        let small = GenericVariant::parse_json(r#"{"age":27,"cold":1}"#).unwrap();
+        for dictionaries in [1, 18] {
+            let sources = (0..dictionaries)
+                .map(|suffix| {
+                    let extra = (0..5362)
+                        .map(|key| format!(r#", "unused_{suffix}_{key:04}_field":0"#))
+                        .collect::<String>();
+                    let wide =
+                        GenericVariant::parse_json(&format!(r#"{{"age":27,"cold":1{extra}}}"#))
+                            .unwrap();
+                    assert!(wide.metadata().len() > 100_000);
+                    GenericVariant::from_parts(small.value().to_vec(), wide.metadata().to_vec())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let input = variant_array(
+                (0..512)
+                    .map(|row| Some(sources[row % dictionaries].clone()))
+                    .collect(),
+            )
+            .unwrap();
+            let shredded = shred_variant_array(input.as_ref(), &physical).unwrap();
+            let mut samples = Vec::new();
+            for run in 0..16 {
+                let start = std::time::Instant::now();
+                let assembled = assemble_shredded_variant_array(shredded.as_ref()).unwrap();
+                if run == 0 {
+                    let first = variant_from_array(assembled.as_ref(), 0).unwrap().unwrap();
+                    assert_eq!(first.to_json().unwrap(), small.to_json().unwrap());
+                }
+                if run >= 2 {
+                    samples.push(start.elapsed());
+                }
+                std::hint::black_box(assembled);
+            }
+            samples.sort();
+            eprintln!(
+                "512 compact residual rows, {dictionaries} dictionaries: {:?}",
+                samples[samples.len() / 2]
+            );
+        }
     }
 
     #[test]
@@ -2343,7 +2427,8 @@ mod tests {
     fn configured_schema_transforms_and_reassembles_variant_batch() {
         let logical_fields = vec![
             DataField::new(0, "id".to_string(), DataType::Int(IntType::new())),
-            DataField::new(1, "v".to_string(), DataType::Variant(VariantType::new())),
+            DataField::new(1, "v".to_string(), DataType::Variant(VariantType::new()))
+                .with_generation_expression(Some("future_variant(id)".into())),
         ];
         let options = HashMap::from([(
             "parquet.variant.shreddingSchema".to_string(),
@@ -2360,6 +2445,10 @@ mod tests {
             .unwrap()
             .expect("shredding fields");
         assert_ne!(logical_fields, physical_fields);
+        assert_eq!(
+            physical_fields[1].generation_expression(),
+            Some("future_variant(id)")
+        );
 
         let variants = vec![
             GenericVariant::parse_json(
@@ -2975,6 +3064,84 @@ mod tests {
     }
 
     #[test]
+    fn clipped_residual_projection_preserves_casts_nulls_and_errors() {
+        let input = shredded_for_test(
+            &[
+                Some(r#"{"hot":1,"a":2,"n":{"x":"3.5"},"bad":"bad","label":"first"}"#),
+                None,
+                Some(r#"{"hot":2,"a":7,"n":{"x":null},"bad":9,"label":"last"}"#),
+            ],
+            r#"[{"name":"hot","type":"INT"}]"#,
+        );
+        // Parquet clips away typed_value for cold-only projections and retains
+        // metadata before value, unlike the canonical plain-Variant layout.
+        let names = [VARIANT_METADATA_FIELD_NAME, VARIANT_VALUE_FIELD_NAME];
+        let fields: Fields = names
+            .iter()
+            .map(|name| {
+                input
+                    .fields()
+                    .iter()
+                    .find(|f| f.name().as_str() == *name)
+                    .unwrap()
+                    .clone()
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let columns = names
+            .iter()
+            .map(|name| input.column_by_name(name).unwrap().clone())
+            .collect();
+        let clipped = StructArray::try_new(fields, columns, input.nulls().cloned()).unwrap();
+        let float = || DataType::Float(FloatType::new());
+        let (row_type, _) = extraction_for_test(&[
+            (float(), "$.a"),
+            (float(), "$.n.x"),
+            (float(), "$.bad"),
+            (float(), "$.missing"),
+            (DataType::VarChar(VarCharType::string_type()), "$.label"),
+        ]);
+        for storage in [clipped.clone(), with_dictionary_metadata(&clipped)] {
+            assert!(!is_shredded_variant_array(&storage));
+            assert!(!is_plain_variant_array(&storage));
+            let result = assemble_variant_extraction_array(&storage, &row_type).unwrap();
+            let result = result.as_any().downcast_ref::<StructArray>().unwrap();
+            assert!(result.is_null(1));
+            for (index, expected) in [
+                vec![Some(2.0), None, Some(7.0)],
+                vec![Some(3.5), None, None],
+                vec![None, None, Some(9.0)],
+                vec![None, None, None],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let values = result
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap();
+                assert_eq!(values.iter().collect::<Vec<_>>(), expected);
+            }
+            let labels = result
+                .column(4)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(
+                labels.iter().collect::<Vec<_>>(),
+                vec![Some("first"), None, Some("last")]
+            );
+            let strict = variant_extraction_row(
+                true,
+                vec![(float(), "$.bad".to_string(), true, "UTC".to_string())],
+            )
+            .unwrap();
+            assert!(assemble_variant_extraction_array(&storage, &strict).is_err());
+        }
+    }
+
+    #[test]
     fn typed_shredded_extraction_falls_back_for_residual_values() {
         let input = shredded_for_test(
             &[
@@ -3097,7 +3264,8 @@ mod tests {
     fn inferred_schema_transforms_and_reassembles_variant_batch() {
         let logical_fields = vec![
             DataField::new(0, "id".to_string(), DataType::Int(IntType::new())),
-            DataField::new(1, "v".to_string(), DataType::Variant(VariantType::new())),
+            DataField::new(1, "v".to_string(), DataType::Variant(VariantType::new()))
+                .with_generation_expression(Some("future_variant(id)".into())),
         ];
         let variants = vec![
             GenericVariant::parse_json(r#"{"age":30,"name":"Alice"}"#).unwrap(),
@@ -3121,6 +3289,10 @@ mod tests {
             infer_variant_shredding_fields(&logical_fields, std::slice::from_ref(&batch), &options)
                 .unwrap()
                 .expect("inferred shredding fields");
+        assert_eq!(
+            physical_fields[1].generation_expression(),
+            Some("future_variant(id)")
+        );
         let DataType::Row(variant_row) = physical_fields[1].data_type() else {
             panic!("expected inferred variant field to become ROW");
         };
@@ -3386,5 +3558,50 @@ mod tests {
             let actual = variant_from_array(restored.as_ref(), row).unwrap().unwrap();
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn parquet_shredded_decimal_rejects_value_exceeding_typed_precision() {
+        use crate::spec::DecimalType;
+
+        let DataType::Row(physical) =
+            variant_shredding_type(&DataType::Decimal(DecimalType::new(9, 0).unwrap())).unwrap()
+        else {
+            panic!("expected shredded Variant ROW");
+        };
+        let schema = build_variant_schema(&physical).unwrap();
+        let original = GenericVariant::parse_json("1").unwrap();
+        let mut row = cast_shredded(&original, &schema).unwrap();
+        assert!(row.field(schema.variant_idx.unwrap()).is_none());
+
+        row.set(
+            schema.typed_idx.unwrap(),
+            ShreddedValue::Decimal128(999_999_999),
+        )
+        .unwrap();
+        let valid = parquet_roundtrip(
+            shredded_rows_to_struct_array(vec![Some(row.clone())], &physical).unwrap(),
+        );
+        let restored = assemble_shredded_variant_array(valid.as_ref()).unwrap();
+        assert_eq!(
+            variant_from_array(restored.as_ref(), 0)
+                .unwrap()
+                .unwrap()
+                .to_json()
+                .unwrap(),
+            "999999999"
+        );
+
+        row.set(
+            schema.typed_idx.unwrap(),
+            ShreddedValue::Decimal128(1_000_000_000),
+        )
+        .unwrap();
+        let invalid =
+            parquet_roundtrip(shredded_rows_to_struct_array(vec![Some(row)], &physical).unwrap());
+        let err = assemble_shredded_variant_array(invalid.as_ref()).unwrap_err();
+        assert!(
+            matches!(err, Error::DataInvalid { message, .. } if message.contains("decimal typed_value precision"))
+        );
     }
 }
