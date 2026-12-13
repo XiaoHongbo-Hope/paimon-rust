@@ -2637,8 +2637,7 @@ impl<'a> PaimonTableScan<'a> {
             next_row_id: snapshot.next_row_id(),
             data_ranges,
         };
-        // Skip credential resolution when the shared pool cannot be used.
-        let epoch = if table_budget.is_some()
+        if table_budget.is_some()
             && (budget.data_bytes > 0 || budget.reader_bytes.unwrap_or(0) > 0)
             && !self.table.schema().core_options().query_auth_enabled()
             && index_entries.iter().any(|entry| {
@@ -2647,17 +2646,13 @@ impl<'a> PaimonTableScan<'a> {
                         .index_file
                         .index_type
                         .eq_ignore_ascii_case(BTREE_GLOBAL_INDEX_TYPE)
-            }) {
-            self.table.file_io().reader_cache_epoch().await?
-        } else {
-            None
-        };
-        if let Some(epoch) = epoch {
+            })
+        {
             super::global_index_scanner::evaluate_global_index_with_options_cached(
                 evaluation,
                 self.table.schema().options(),
-                Arc::clone(&self.table.btree_reader_cache),
-                super::global_index_scanner::ReaderCacheVersion { epoch, budget },
+                Arc::clone(&self.table.btree_metadata_cache),
+                budget,
             )
             .await
         } else {
@@ -6449,7 +6444,7 @@ mod tests {
         scan.evaluate_global_index_row_ranges(&diff_snapshot(1), &entries, settings, &[])
             .await
             .unwrap();
-        let warm = view.btree_reader_cache.retained_bytes();
+        let warm = view.btree_metadata_cache.retained_bytes();
         assert!(warm.0 > 0 && warm.1 > 0);
 
         let mut bitmap = entries;
@@ -6478,7 +6473,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ranges, Some(vec![RowRange::new(1, 2)]));
-        assert_eq!(view.btree_reader_cache.retained_bytes(), warm);
+        assert_eq!(view.btree_metadata_cache.retained_bytes(), warm);
     }
 
     #[tokio::test]
@@ -6504,7 +6499,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(ranges, Some(vec![RowRange::new(10, 10)]));
-                let (readers, blocks) = view.btree_reader_cache.retained_bytes();
+                let (readers, blocks) = view.btree_metadata_cache.retained_bytes();
                 assert_eq!(
                     readers > 0,
                     expect_reader,
@@ -6553,7 +6548,7 @@ mod tests {
                     .unwrap(),
                 Some(vec![RowRange::new(10, 10)])
             );
-            let warm = table.btree_reader_cache.retained_bytes();
+            let warm = table.btree_metadata_cache.retained_bytes();
             assert!(warm.0 > 0 && warm.1 > 0);
             assert_eq!(
                 value
@@ -6563,9 +6558,9 @@ mod tests {
                 Some(vec![RowRange::new(10, 10)])
             );
             assert!(table
-                .btree_reader_cache
-                .contains_reader("memory:/budget/index/test.index"));
-            assert_eq!(table.btree_reader_cache.retained_bytes(), warm);
+                .btree_metadata_cache
+                .contains_metadata("memory:/budget/index/test.index"));
+            assert_eq!(table.btree_metadata_cache.retained_bytes(), warm);
         }
     }
 
@@ -6577,7 +6572,7 @@ mod tests {
         scan.evaluate_global_index_row_ranges(&snapshot, &entries, settings, &[])
             .await
             .unwrap();
-        let warm = table.btree_reader_cache.retained_bytes();
+        let warm = table.btree_metadata_cache.retained_bytes();
         assert!(warm.0 > 0 && warm.1 > 0);
         for size in ["0", "1 mb"] {
             let view = table.copy_with_options(HashMap::from([(
@@ -6591,17 +6586,20 @@ mod tests {
                     .unwrap(),
                 Some(vec![RowRange::new(10, 10)])
             );
-            assert_eq!(table.btree_reader_cache.retained_bytes(), warm);
+            assert_eq!(table.btree_metadata_cache.retained_bytes(), warm);
             assert!(!std::sync::Arc::ptr_eq(
-                &table.btree_reader_cache,
-                &view.btree_reader_cache
+                &table.btree_metadata_cache,
+                &view.btree_metadata_cache
             ));
-            assert_eq!(view.btree_reader_cache.retained_bytes().0 > 0, size != "0");
+            assert_eq!(
+                view.btree_metadata_cache.retained_bytes().0 > 0,
+                size != "0"
+            );
         }
         let unchanged = table.copy_with_options(HashMap::new());
         assert!(std::sync::Arc::ptr_eq(
-            &table.btree_reader_cache,
-            &unchanged.btree_reader_cache
+            &table.btree_metadata_cache,
+            &unchanged.btree_metadata_cache
         ));
     }
 

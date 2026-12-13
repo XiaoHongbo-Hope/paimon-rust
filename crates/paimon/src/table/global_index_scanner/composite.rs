@@ -153,7 +153,7 @@ impl GlobalIndexScanner {
                     };
                     let queried = reader.query_composite(plan).await;
                     if cacheable && queried.is_ok() {
-                        self.return_reader(
+                        self.retain_metadata(
                             entry.resolved_path(&self.table_path),
                             key_type.clone(),
                             reader,

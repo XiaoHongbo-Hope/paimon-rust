@@ -26,6 +26,7 @@ use crate::btree::key_serde::is_key_comparison_failure;
 use crate::btree::query::{BetweenInfo, IndexQuery};
 use crate::btree::{make_key_comparator, serialize_datum, BTreeIndexMeta, BTreeIndexReader};
 use crate::fm_index::FMGlobalIndexReader;
+use crate::io::FileRead;
 use crate::spec::{DataType, Datum, PredicateOperator};
 use crate::table::bitmap_global_index_format::serialize_bitmap_datum;
 use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
@@ -220,14 +221,13 @@ impl GlobalIndexScanner {
             });
         }
 
-        // Each concurrent task owns its reader. Only return it to the shared
-        // cache after all predicates for this shard have completed.
+        // Only retain metadata after all predicates for this shard succeeded.
         if let Some(OpenedGlobalIndexReader::BTree {
             reader,
             cacheable: true,
         }) = reader.take()
         {
-            self.return_reader(
+            self.retain_metadata(
                 entry.resolved_path(&self.table_path),
                 data_type.clone(),
                 reader,
@@ -250,9 +250,7 @@ impl GlobalIndexScanner {
         }
     }
 
-    /// Get a cached reader or open a new one for the given resolved path. The
-    /// cache uses the resolved path and key type, so distinct external paths
-    /// or comparators never reuse one another's reader.
+    /// Bind cached metadata to the current file handle, or load it on a miss.
     pub(super) async fn get_or_open_reader(
         &self,
         entry: &GlobalIndexEntry,
@@ -261,54 +259,59 @@ impl GlobalIndexScanner {
     ) -> Result<OpenedGlobalIndexReader> {
         let resolved_path = entry.resolved_path(&self.table_path);
         let caches = self.btree_caches_for_path(&resolved_path);
-        let (io, cacheable) = self
-            .file_io
-            .reader_for_epoch(caches.version.map(|v| v.epoch))
-            .await?;
-        let blocks = &caches.blocks;
-        if cacheable {
-            let key = (resolved_path.clone(), data_type.clone());
-            let local = self
-                .local_readers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop(&key);
-            if let Some(mut reader) = local.or_else(|| caches.readers.take(&key, caches.version)) {
-                reader.set_data_block_cache(Arc::clone(blocks));
-                return Ok(OpenedGlobalIndexReader::BTree { reader, cacheable });
-            }
-        }
-        let blocks = if cacheable {
-            Arc::clone(blocks)
-        } else {
-            // Skip returning even the readers opened before the refresh.
-            self.stale_epoch
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(super::BTreeDataBlockCache::new(0))
-        };
-
         #[cfg(test)]
         if let Some(probe) = &self.query_io_probe {
-            probe.btree_opens.fetch_add(1, super::TestOrdering::SeqCst);
+            probe
+                .btree_open_attempts
+                .fetch_add(1, super::TestOrdering::SeqCst);
         }
-
-        // Open new reader
-        let input = io.new_input(&resolved_path)?;
+        // Resolve the current provider once. Both metadata and blocks must use
+        // the identity supplied by the very handle that will serve the reads.
+        let input = self.file_io.new_input(&resolved_path)?;
         let file_size = if entry.file_size > 0 {
             entry.file_size as u64
         } else {
             input.metadata().await?.size
         };
         let file_reader = input.reader_with_size(file_size).await?;
-
         let cmp = make_key_comparator(data_type);
+        let identity = file_reader.cache_key().map(Arc::<str>::from);
+        let cacheable = identity.is_some();
+        let blocks = if let Some(id) = &identity {
+            let key = (resolved_path.clone(), data_type.clone(), Arc::clone(id));
+            let local = self
+                .local_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop(&key);
+            if let Some(metadata) = local.or_else(|| caches.readers.take(&key)) {
+                let reader = BTreeIndexReader::from_metadata(
+                    Box::new(file_reader),
+                    metadata,
+                    cmp,
+                    Arc::clone(&caches.blocks),
+                    Arc::clone(id),
+                );
+                return Ok(OpenedGlobalIndexReader::BTree { reader, cacheable });
+            }
+            Arc::clone(&caches.blocks)
+        } else {
+            Arc::new(super::BTreeDataBlockCache::new(0))
+        };
+
+        #[cfg(test)]
+        if let Some(probe) = &self.query_io_probe {
+            probe
+                .btree_metadata_loads
+                .fetch_add(1, super::TestOrdering::SeqCst);
+        }
         BTreeIndexReader::open_with_data_block_cache(
             Box::new(file_reader),
             file_size,
             meta,
             cmp,
             blocks,
-            Arc::from(resolved_path.as_str()),
+            identity.unwrap_or_default(),
         )
         .await
         .map(|reader| OpenedGlobalIndexReader::BTree { reader, cacheable })
@@ -512,16 +515,17 @@ impl GlobalIndexScanner {
         plan
     }
 
-    /// Return a reader to the cache for future reuse.
-    pub(super) fn return_reader(
+    /// Retain only parsed metadata. The file handle is dropped here.
+    pub(super) fn retain_metadata(
         &self,
         resolved_path: String,
         data_type: DataType,
         reader: BTreeIndexReader<BoxedCmp>,
     ) {
-        self.local_readers
+        let (identity, metadata) = reader.into_metadata();
+        self.local_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .put((resolved_path, data_type), reader);
+            .put((resolved_path, data_type, identity), metadata);
     }
 }

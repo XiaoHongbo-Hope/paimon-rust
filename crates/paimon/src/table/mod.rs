@@ -328,7 +328,7 @@ impl ReadSnapshot {
 pub struct Table {
     file_io: FileIO,
     /// Immutable BTree reader metadata shared by scans of this handle.
-    btree_reader_cache: Arc<global_index_scanner::SharedBTreeReaderCache>,
+    btree_metadata_cache: Arc<global_index_scanner::BTreeMetadataCache>,
     identifier: Identifier,
     location: String,
     schema: TableSchema,
@@ -363,7 +363,7 @@ impl Table {
         let branch = DEFAULT_MAIN_BRANCH.to_string();
         Self {
             file_io,
-            btree_reader_cache: Arc::new(global_index_scanner::SharedBTreeReaderCache::new()),
+            btree_metadata_cache: Arc::new(global_index_scanner::BTreeMetadataCache::new()),
             identifier,
             location,
             schema,
@@ -407,7 +407,7 @@ impl Table {
 
         Ok(Self {
             file_io,
-            btree_reader_cache: Arc::new(global_index_scanner::SharedBTreeReaderCache::new()),
+            btree_metadata_cache: Arc::new(global_index_scanner::BTreeMetadataCache::new()),
             identifier,
             location,
             schema,
@@ -740,14 +740,14 @@ impl Table {
     fn btree_cache_for_schema(
         &self,
         schema: &TableSchema,
-    ) -> Arc<global_index_scanner::SharedBTreeReaderCache> {
+    ) -> Arc<global_index_scanner::BTreeMetadataCache> {
         // Keep option validation at scan time, after field overrides are resolved.
         if self.schema.core_options().btree_index_cache_budget().ok()
             == schema.core_options().btree_index_cache_budget().ok()
         {
-            Arc::clone(&self.btree_reader_cache)
+            Arc::clone(&self.btree_metadata_cache)
         } else {
-            Arc::new(global_index_scanner::SharedBTreeReaderCache::new())
+            Arc::new(global_index_scanner::BTreeMetadataCache::new())
         }
     }
 
@@ -777,7 +777,7 @@ impl Table {
         let schema = self.schema.copy_with_options(extra);
         Self {
             file_io: self.file_io.clone(),
-            btree_reader_cache: self.btree_cache_for_schema(&schema),
+            btree_metadata_cache: self.btree_cache_for_schema(&schema),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
             schema,
@@ -833,7 +833,7 @@ impl Table {
             .iter()
             .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
             return Ok(Self {
-                btree_reader_cache: self.btree_cache_for_schema(&schema),
+                btree_metadata_cache: self.btree_cache_for_schema(&schema),
                 schema,
                 travel_snapshot: if changed {
                     None
@@ -851,7 +851,7 @@ impl Table {
             schema_manager.with_branch(branch)
         };
         Ok(Self {
-            btree_reader_cache: self.btree_cache_for_schema(&schema),
+            btree_metadata_cache: self.btree_cache_for_schema(&schema),
             schema,
             schema_manager,
             branch: branch.to_string(),
@@ -1183,7 +1183,7 @@ impl Table {
         options.insert("branch".to_string(), branch.clone());
         Ok(Self {
             file_io: self.file_io.clone(),
-            btree_reader_cache: self.btree_cache_for_schema(&schema),
+            btree_metadata_cache: self.btree_cache_for_schema(&schema),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
             schema: schema.copy_with_replaced_options(options),
