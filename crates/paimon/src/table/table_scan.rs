@@ -25,7 +25,7 @@ use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
 use super::global_index_scanner::RowRangeIndex;
-use super::global_index_types::normalize_queryable_global_index_type;
+use super::global_index_types::{normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE};
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
@@ -2627,13 +2627,21 @@ impl<'a> PaimonTableScan<'a> {
             next_row_id: snapshot.next_row_id(),
             data_ranges,
         };
-        if self.table.schema().core_options().query_auth_enabled() {
-            super::global_index_scanner::evaluate_global_index_with_options(
-                evaluation,
-                self.table.schema().options(),
-            )
-            .await
-        } else if let Some(epoch) = self.table.file_io().reader_cache_epoch().await? {
+        // Other index families must not replace a warm field-specific BTree
+        // pool with the table default or refresh credentials for reader reuse.
+        let epoch = if !self.table.schema().core_options().query_auth_enabled()
+            && index_entries.iter().any(|entry| {
+                entry.kind == FileKind::Add
+                    && entry
+                        .index_file
+                        .index_type
+                        .eq_ignore_ascii_case(BTREE_GLOBAL_INDEX_TYPE)
+            }) {
+            self.table.file_io().reader_cache_epoch().await?
+        } else {
+            None
+        };
+        if let Some(epoch) = epoch {
             super::global_index_scanner::evaluate_global_index_with_options_cached(
                 evaluation,
                 self.table.schema().options(),
@@ -6363,8 +6371,12 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn btree_table_scan_respects_cache_budget() {
+    async fn btree_budget_fixture() -> (
+        Table,
+        [IndexManifestEntry; 1],
+        Predicate,
+        super::GlobalIndexScanSettings,
+    ) {
         let table =
             data_evolution_test_table("memory:/budget", two_column_schema(0, "id", "value"));
         let bytes = include_bytes!("../../testdata/btree/btree_int_100_no_compress.bin");
@@ -6409,6 +6421,55 @@ mod tests {
             search_mode: super::GlobalIndexSearchMode::Fast,
             thread_num: 1,
         };
+        (table, entries, predicate, settings)
+    }
+
+    #[tokio::test]
+    async fn btree_bitmap_scan_preserves_warm_field_cache() {
+        let (table, entries, predicate, settings) = btree_budget_fixture().await;
+        let view = table.copy_with_options(HashMap::from([(
+            "fields.id.global-index.btree.index-options".into(),
+            r#"{"cache-size":"1 mb"}"#.into(),
+        )]));
+        let scan = PaimonTableScan::new(&view, None, vec![predicate], None, None, None);
+        scan.evaluate_global_index_row_ranges(&diff_snapshot(1), &entries, settings, &[])
+            .await
+            .unwrap();
+        let warm = view.btree_reader_cache.retained_bytes();
+        assert!(warm.0 > 0 && warm.1 > 0);
+
+        let mut bitmap = entries;
+        let file = &mut bitmap[0].index_file;
+        file.index_type = "bitmap".into();
+        file.file_name = "bitmap.index".into();
+        let bytes = include_bytes!("../../testdata/bitmap/bitmap_int_logical_java.index");
+        file.file_size = bytes.len() as i64;
+        file.row_count = 6;
+        let meta = file.global_index_meta.as_mut().unwrap();
+        meta.row_range_end = 5;
+        meta.index_meta = Some(
+            include_bytes!("../../testdata/bitmap/bitmap_int_logical_java.index.meta").to_vec(),
+        );
+        view.file_io()
+            .new_output("memory:/budget/index/bitmap.index")
+            .unwrap()
+            .write(Bytes::from_static(bytes))
+            .await
+            .unwrap();
+        let filter = PredicateBuilder::new(view.schema().fields())
+            .equal("id", Datum::Int(0))
+            .unwrap();
+        let ranges = PaimonTableScan::new(&view, None, vec![filter], None, None, None)
+            .evaluate_global_index_row_ranges(&diff_snapshot(1), &bitmap, settings, &[])
+            .await
+            .unwrap();
+        assert_eq!(ranges, Some(vec![RowRange::new(1, 2)]));
+        assert_eq!(view.btree_reader_cache.retained_bytes(), warm);
+    }
+
+    #[tokio::test]
+    async fn btree_table_scan_respects_cache_budget() {
+        let (table, entries, predicate, settings) = btree_budget_fixture().await;
         for (size, ratio, expect_reader) in [
             ("0", "0.1", false),
             ("1 mb", "0.25", true),

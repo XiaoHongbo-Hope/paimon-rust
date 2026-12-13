@@ -166,15 +166,15 @@ impl SharedBTreeReaderCache {
         key: ReaderKey,
         mut reader: BTreeIndexReader<BoxedCmp>,
         version: Option<ReaderCacheVersion>,
-    ) {
+    ) -> Option<(ReaderKey, BTreeIndexReader<BoxedCmp>)> {
         let max_bytes = version.map_or(usize::MAX, ReaderCacheVersion::reader_limit);
         let weight = reader.cache_weight().saturating_add(key.0.capacity());
         if weight > max_bytes {
-            return;
+            return Some((key, reader));
         }
         let mut state = self.state.lock().unwrap();
         if state.version != version {
-            return;
+            return Some((key, reader));
         }
         if let Some(cache) = &state.data_blocks {
             reader.set_data_block_cache(Arc::clone(cache));
@@ -191,6 +191,7 @@ impl SharedBTreeReaderCache {
             state.bytes = state.bytes.saturating_sub(old_weight);
         }
         state.update_shared_pool();
+        None
     }
 }
 
@@ -281,6 +282,9 @@ pub(crate) struct GlobalIndexScanner {
     coverage_by_field: HashMap<i32, Vec<RowRange>>,
     /// Schema fields for field_id lookup.
     schema_fields: Vec<DataField>,
+    /// Readers rejected by the table budget can still serve sibling predicates.
+    /// These handles are dropped with this scanner and never shared across scans.
+    local_readers: Mutex<HashMap<ReaderKey, BTreeIndexReader<BoxedCmp>>>,
     /// Serialize use of each BTree reader across concurrent predicate branches.
     btree_file_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
@@ -523,6 +527,7 @@ impl GlobalIndexScanner {
             #[cfg(test)]
             coverage_by_field,
             schema_fields: schema_fields.to_vec(),
+            local_readers: Mutex::new(HashMap::new()),
             btree_file_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             query_io_probe: None,

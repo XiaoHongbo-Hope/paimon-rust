@@ -4358,7 +4358,7 @@ async fn test_btree_different_field_budget_reuses_readers_only_within_scan() {
         fields[0].data_type().clone(),
     ));
 
-    for (size, expected_opens) in [("1 mb", 2), ("1", 4), ("0", 4)] {
+    for size in ["1 mb", "1", "0"] {
         let options = HashMap::from([
             ("btree-index.cache-size".into(), "2 mb".into()),
             ("btree-index.high-priority-pool-ratio".into(), "0.5".into()),
@@ -4403,7 +4403,7 @@ async fn test_btree_different_field_budget_reuses_readers_only_within_scan() {
         }
         assert_eq!(
             probe.btree_opens.load(TestOrdering::SeqCst),
-            expected_opens,
+            2,
             "cache-size={size}"
         );
     }
@@ -4452,7 +4452,9 @@ async fn test_btree_reader_cache_reuses_opened_shard_across_scanners() {
         .unwrap()
         .unwrap()
         .with_reader_cache(Arc::clone(&cache), cache_version(1));
-    cache.put(cached_key, old_reader, Some(cache_version(0)));
+    assert!(cache
+        .put(cached_key, old_reader, Some(cache_version(0)))
+        .is_some());
     assert!(cache.state.lock().unwrap().readers.is_empty());
     scanner.evaluate(&int_eq("id", 0, 20)).await.unwrap();
     assert_eq!(cache.state.lock().unwrap().readers.len(), 1);
@@ -4489,20 +4491,52 @@ async fn test_btree_reader_cache_respects_byte_limit() {
     let entries = vec![make_global_index_entry(&name, 1, 0, 99, &meta)];
     let fields = int_schema_fields();
     let cache = Arc::new(SharedBTreeReaderCache::new());
-    let probe = Arc::new(QueryIoProbe::default());
-    let mut version = cache_version(0);
-    version.budget.reader_bytes = Some(0);
-    for _ in 0..2 {
-        let mut scanner =
-            GlobalIndexScanner::create(&io, &path, 4, i64::MAX, i64::MAX, &entries, &fields)
-                .unwrap()
-                .unwrap()
-                .with_reader_cache(Arc::clone(&cache), version);
-        scanner.query_io_probe = Some(Arc::clone(&probe));
-        scanner.evaluate(&int_eq("id", 0, 20)).await.unwrap();
+    let predicate = Predicate::or(
+        [10, 20, 30, 40]
+            .map(|value| int_eq("id", 0, value))
+            .to_vec(),
+    );
+    for size in ["0", "1", "1 mb"] {
+        let options = HashMap::from([("btree-index.cache-size".into(), size.into())]);
+        let budget = crate::spec::CoreOptions::new(&options)
+            .btree_index_cache_budget()
+            .unwrap();
+        let probe = Arc::new(QueryIoProbe::default());
+        for _ in 0..2 {
+            let mut scanner = GlobalIndexScanner::create_with_fm_options(
+                &io,
+                &path,
+                4,
+                i64::MAX,
+                budget.data_bytes,
+                i64::MAX,
+                &entries,
+                &fields,
+                FMReadOptions::default(),
+            )
+            .unwrap()
+            .unwrap()
+            .with_reader_cache(Arc::clone(&cache), ReaderCacheVersion { epoch: 0, budget })
+            .with_field_options(&options, &entries)
+            .unwrap();
+            scanner.query_io_probe = Some(Arc::clone(&probe));
+            let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
+            assert_eq!(
+                result.row_ranges,
+                [5, 10, 15, 20].map(|row| RowRange::new(row, row)).to_vec()
+            );
+        }
+        let shared = size == "1 mb";
+        assert_eq!(
+            probe.btree_opens.load(TestOrdering::SeqCst),
+            if shared { 1 } else { 2 },
+            "size={size}"
+        );
+        assert_eq!(
+            cache.state.lock().unwrap().readers.len(),
+            usize::from(shared)
+        );
     }
-    assert_eq!(probe.btree_opens.load(TestOrdering::SeqCst), 2);
-    assert!(cache.state.lock().unwrap().readers.is_empty());
 }
 
 const EPOCH_PATH: &str = "memory:/epoch";
@@ -4637,7 +4671,7 @@ async fn test_btree_provider_refresh_between_scan_and_open() {
     assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
     assert!(cache.state.lock().unwrap().readers.is_empty());
     // A parked old reader must also be bypassed on a cache hit.
-    cache.put(key, parked, Some(cache_version(epoch)));
+    assert!(cache.put(key, parked, Some(cache_version(epoch))).is_none());
     let result = scanner.evaluate(&predicate).await.unwrap().unwrap();
     assert_eq!(result.row_ranges, vec![RowRange::new(1, 1)]);
     let current = scan(io.reader_cache_epoch().await.unwrap().unwrap());

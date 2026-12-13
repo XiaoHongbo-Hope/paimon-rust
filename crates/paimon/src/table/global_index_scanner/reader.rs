@@ -261,22 +261,23 @@ impl GlobalIndexScanner {
     ) -> Result<OpenedGlobalIndexReader> {
         let resolved_path = entry.resolved_path(&self.table_path);
         let caches = self.btree_caches_for_path(&resolved_path);
-        let (io, same_epoch) = self
+        let (io, cacheable) = self
             .file_io
             .reader_for_epoch(caches.version.map(|v| v.epoch))
             .await?;
-        let cacheable = same_epoch && caches.version.is_none_or(|v| v.reader_limit() > 0);
         let blocks = &caches.blocks;
         if cacheable {
+            let key = (resolved_path.clone(), data_type.clone());
             if let Some(mut reader) = caches
                 .readers
-                .take(&(resolved_path.clone(), data_type.clone()), caches.version)
+                .take(&key, caches.version)
+                .or_else(|| self.local_readers.lock().unwrap().remove(&key))
             {
                 reader.set_data_block_cache(Arc::clone(blocks));
                 return Ok(OpenedGlobalIndexReader::BTree { reader, cacheable });
             }
         }
-        let blocks = if same_epoch {
+        let blocks = if cacheable {
             Arc::clone(blocks)
         } else {
             // A different generation must neither consume nor populate this scan's cache.
@@ -516,8 +517,12 @@ impl GlobalIndexScanner {
         reader: BTreeIndexReader<BoxedCmp>,
     ) {
         let caches = self.btree_caches_for_path(&resolved_path);
-        caches
-            .readers
-            .put((resolved_path, data_type), reader, caches.version);
+        if let Some((key, reader)) =
+            caches
+                .readers
+                .put((resolved_path, data_type), reader, caches.version)
+        {
+            self.local_readers.lock().unwrap().insert(key, reader);
+        }
     }
 }
