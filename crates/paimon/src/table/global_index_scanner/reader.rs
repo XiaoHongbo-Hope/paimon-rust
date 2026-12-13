@@ -268,11 +268,8 @@ impl GlobalIndexScanner {
         let blocks = &caches.blocks;
         if cacheable {
             let key = (resolved_path.clone(), data_type.clone());
-            if let Some(mut reader) = caches
-                .readers
-                .take(&key, caches.version)
-                .or_else(|| self.local_readers.lock().unwrap().remove(&key))
-            {
+            let local = self.local_readers.lock().unwrap().pop(&key);
+            if let Some(mut reader) = local.or_else(|| caches.readers.take(&key, caches.version)) {
                 reader.set_data_block_cache(Arc::clone(blocks));
                 return Ok(OpenedGlobalIndexReader::BTree { reader, cacheable });
             }
@@ -516,13 +513,9 @@ impl GlobalIndexScanner {
         data_type: DataType,
         reader: BTreeIndexReader<BoxedCmp>,
     ) {
-        let caches = self.btree_caches_for_path(&resolved_path);
-        if let Some((key, reader)) =
-            caches
-                .readers
-                .put((resolved_path, data_type), reader, caches.version)
-        {
-            self.local_readers.lock().unwrap().insert(key, reader);
-        }
+        self.local_readers
+            .lock()
+            .unwrap()
+            .put((resolved_path, data_type), reader);
     }
 }

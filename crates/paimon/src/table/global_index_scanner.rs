@@ -166,15 +166,15 @@ impl SharedBTreeReaderCache {
         key: ReaderKey,
         mut reader: BTreeIndexReader<BoxedCmp>,
         version: Option<ReaderCacheVersion>,
-    ) -> Option<(ReaderKey, BTreeIndexReader<BoxedCmp>)> {
+    ) {
         let max_bytes = version.map_or(usize::MAX, ReaderCacheVersion::reader_limit);
         let weight = reader.cache_weight().saturating_add(key.0.capacity());
         if weight > max_bytes {
-            return Some((key, reader));
+            return;
         }
         let mut state = self.state.lock().unwrap();
         if state.version != version {
-            return Some((key, reader));
+            return;
         }
         if let Some(cache) = &state.data_blocks {
             reader.set_data_block_cache(Arc::clone(cache));
@@ -191,7 +191,6 @@ impl SharedBTreeReaderCache {
             state.bytes = state.bytes.saturating_sub(old_weight);
         }
         state.update_shared_pool();
-        None
     }
 }
 
@@ -282,9 +281,9 @@ pub(crate) struct GlobalIndexScanner {
     coverage_by_field: HashMap<i32, Vec<RowRange>>,
     /// Schema fields for field_id lookup.
     schema_fields: Vec<DataField>,
-    /// Readers rejected by the table budget can still serve sibling predicates.
-    /// These handles are dropped with this scanner and never shared across scans.
-    local_readers: Mutex<HashMap<ReaderKey, BTreeIndexReader<BoxedCmp>>>,
+    /// Keep readers available to sibling predicates regardless of the table
+    /// budget. Return them in recency order when the scan finishes.
+    local_readers: Mutex<LruCache<ReaderKey, BTreeIndexReader<BoxedCmp>>>,
     /// Serialize use of each BTree reader across concurrent predicate branches.
     btree_file_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
@@ -320,6 +319,31 @@ struct FieldReadOptions {
     btree_caches: BTreeCaches,
     fm_options: FMReadOptions,
     fm_context: Arc<FMReadContext>,
+}
+
+impl Drop for GlobalIndexScanner {
+    fn drop(&mut self) {
+        let Some(version) = self.btree_caches.version else {
+            return;
+        };
+        if version.reader_limit() == 0 || std::thread::panicking() {
+            return;
+        }
+        let Ok(local) = self.local_readers.get_mut() else {
+            return;
+        };
+        // Insert oldest first so a small shared pool keeps the most recent shards.
+        while let Some((key, reader)) = local.pop_lru() {
+            if self
+                .field_read_options
+                .get(&key.0)
+                .is_some_and(|field| field.btree_caches.version != Some(version))
+            {
+                continue;
+            }
+            self.btree_caches.readers.put(key, reader, Some(version));
+        }
+    }
 }
 
 impl GlobalIndexScanner {
@@ -527,7 +551,7 @@ impl GlobalIndexScanner {
             #[cfg(test)]
             coverage_by_field,
             schema_fields: schema_fields.to_vec(),
-            local_readers: Mutex::new(HashMap::new()),
+            local_readers: Mutex::new(LruCache::unbounded()),
             btree_file_locks: Mutex::new(HashMap::new()),
             #[cfg(test)]
             query_io_probe: None,
@@ -703,8 +727,7 @@ impl GlobalIndexScanner {
         if version.budget == budget {
             return self.btree_caches.clone();
         }
-        // A different budget needs its own scan-local pool. Keep reader metadata
-        // and data blocks together so a zero priority ratio shares the same limit.
+        // A different budget uses scan-local blocks and readers only.
         let mut caches = BTreeCaches::new(budget.data_bytes);
         caches.attach(ReaderCacheVersion { budget, ..version });
         caches
