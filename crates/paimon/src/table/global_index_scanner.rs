@@ -74,7 +74,7 @@ pub(super) struct BTreeMetadataCache {
 }
 
 struct MetadataCacheState {
-    readers: LruCache<MetadataKey, CachedMetadata>,
+    metadata: LruCache<MetadataKey, CachedMetadata>,
     bytes: usize,
     budget: Option<BTreeCacheBudget>,
     data_blocks: Option<Arc<BTreeDataBlockCache>>,
@@ -90,7 +90,7 @@ impl BTreeMetadataCache {
     #[cfg(test)]
     pub(super) fn contains_metadata(&self, path: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.readers.iter().any(|((key, _, _), _)| key == path)
+        state.metadata.iter().any(|((key, _, _), _)| key == path)
     }
 
     #[cfg(test)]
@@ -108,7 +108,7 @@ impl BTreeMetadataCache {
     pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(MetadataCacheState {
-                readers: LruCache::unbounded(),
+                metadata: LruCache::unbounded(),
                 bytes: 0,
                 budget: None,
                 data_blocks: None,
@@ -121,7 +121,7 @@ impl BTreeMetadataCache {
         if state.budget == Some(budget) {
             *blocks = Arc::clone(state.data_blocks.as_ref().unwrap());
         } else {
-            state.readers.clear();
+            state.metadata.clear();
             state.bytes = 0;
             state.budget = Some(budget);
             state.data_blocks = Some(Arc::clone(blocks));
@@ -130,10 +130,10 @@ impl BTreeMetadataCache {
 
     fn take(&self, key: &MetadataKey) -> Option<crate::btree::BTreeIndexMetadata> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (reader, weight) = state.readers.pop(key)?;
+        let (metadata, weight) = state.metadata.pop(key)?;
         state.bytes = state.bytes.saturating_sub(weight);
         state.update_shared_pool();
-        Some(reader)
+        Some(metadata)
     }
 
     fn put(
@@ -154,13 +154,13 @@ impl BTreeMetadataCache {
         if state.budget != Some(budget) {
             return;
         }
-        if let Some((_, old_weight)) = state.readers.pop(&key) {
+        if let Some((_, old_weight)) = state.metadata.pop(&key) {
             state.bytes = state.bytes.saturating_sub(old_weight);
         }
         state.bytes = state.bytes.saturating_add(weight);
-        state.readers.put(key, (metadata, weight));
+        state.metadata.put(key, (metadata, weight));
         while state.bytes > max_bytes {
-            let Some((_, (_, old_weight))) = state.readers.pop_lru() else {
+            let Some((_, (_, old_weight))) = state.metadata.pop_lru() else {
                 break;
             };
             state.bytes = state.bytes.saturating_sub(old_weight);
@@ -260,7 +260,7 @@ pub(crate) struct GlobalIndexScanner {
     /// Keep metadata available to sibling predicates regardless of the table
     /// budget. Return entries in recency order when the scan finishes.
     local_metadata: Mutex<LruCache<MetadataKey, crate::btree::BTreeIndexMetadata>>,
-    /// Serialize use of each BTree reader across concurrent predicate branches.
+    /// Serialize access to each BTree shard across concurrent predicate branches.
     btree_file_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     query_io_probe: Option<Arc<QueryIoProbe>>,
@@ -269,7 +269,7 @@ pub(crate) struct GlobalIndexScanner {
 #[derive(Clone)]
 struct BTreeCaches {
     blocks: Arc<BTreeDataBlockCache>,
-    readers: Arc<BTreeMetadataCache>,
+    metadata: Arc<BTreeMetadataCache>,
     budget: Option<BTreeCacheBudget>,
 }
 
@@ -277,13 +277,13 @@ impl BTreeCaches {
     fn new(data_bytes: usize) -> Self {
         Self {
             blocks: Arc::new(BTreeDataBlockCache::new(data_bytes)),
-            readers: Arc::new(BTreeMetadataCache::new()),
+            metadata: Arc::new(BTreeMetadataCache::new()),
             budget: None,
         }
     }
 
     fn attach(&mut self, budget: BTreeCacheBudget) {
-        self.readers.attach(budget, &mut self.blocks);
+        self.metadata.attach(budget, &mut self.blocks);
         self.budget = Some(budget);
     }
 }
@@ -309,7 +309,7 @@ impl Drop for GlobalIndexScanner {
             return;
         };
         // Insert oldest first so a small shared pool keeps the most recent shards.
-        while let Some((key, reader)) = local.pop_lru() {
+        while let Some((key, metadata)) = local.pop_lru() {
             if self
                 .field_read_options
                 .get(&key.0)
@@ -317,7 +317,7 @@ impl Drop for GlobalIndexScanner {
             {
                 continue;
             }
-            self.btree_caches.readers.put(key, reader, budget);
+            self.btree_caches.metadata.put(key, metadata, budget);
         }
     }
 }
@@ -542,7 +542,7 @@ impl GlobalIndexScanner {
         cache: Arc<BTreeMetadataCache>,
         budget: BTreeCacheBudget,
     ) -> Self {
-        self.btree_caches.readers = cache;
+        self.btree_caches.metadata = cache;
         self.btree_caches.attach(budget);
         self
     }
@@ -709,7 +709,7 @@ impl GlobalIndexScanner {
         if table_budget == budget {
             return self.btree_caches.clone();
         }
-        // A different budget uses scan-local blocks and readers only.
+        // A different budget uses scan-local blocks and metadata only.
         let mut caches = BTreeCaches::new(budget.data_bytes);
         caches.attach(budget);
         caches

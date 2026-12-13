@@ -284,7 +284,7 @@ impl GlobalIndexScanner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop(&key);
-            if let Some(metadata) = local.or_else(|| caches.readers.take(&key)) {
+            if let Some(metadata) = local.or_else(|| caches.metadata.take(&key)) {
                 let reader = BTreeIndexReader::from_metadata(
                     Box::new(file_reader),
                     metadata,

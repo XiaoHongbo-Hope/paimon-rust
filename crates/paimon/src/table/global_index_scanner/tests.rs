@@ -4609,7 +4609,7 @@ fn cache_budget() -> BTreeCacheBudget {
 }
 
 #[tokio::test]
-async fn test_btree_different_field_budget_reuses_readers_only_within_scan() {
+async fn test_btree_different_field_budget_reuses_metadata_only_within_scan() {
     let (io, path, name, _tmp) = setup_testdata_table("btree_int_100_no_compress.bin");
     let meta = BTreeIndexMeta::new(Some(le_int_key(0)), Some(le_int_key(198)), false);
     io.copy_file(
@@ -4670,7 +4670,7 @@ async fn test_btree_different_field_budget_reuses_readers_only_within_scan() {
                 let row = i64::from(value / 2);
                 assert_eq!(result.row_ranges, vec![RowRange::new(row, row)]);
             }
-            assert!(cache.state.lock().unwrap().readers.is_empty());
+            assert!(cache.state.lock().unwrap().metadata.is_empty());
         }
         assert_eq!(
             probe.btree_metadata_loads.load(TestOrdering::SeqCst),
@@ -4703,12 +4703,12 @@ async fn test_btree_metadata_cache_reuses_opened_shard_across_scanners() {
         assert_eq!(result.row_ranges, vec![RowRange::new(10, 10)]);
     }
     assert_eq!(probe.btree_metadata_loads.load(TestOrdering::SeqCst), 1);
-    assert_eq!(cache.state.lock().unwrap().readers.len(), 1);
+    assert_eq!(cache.state.lock().unwrap().metadata.len(), 1);
     let cached_key = cache
         .state
         .lock()
         .unwrap()
-        .readers
+        .metadata
         .iter()
         .next()
         .unwrap()
@@ -4769,7 +4769,7 @@ async fn test_btree_metadata_cache_respects_byte_limit() {
             "size={size}"
         );
         assert_eq!(
-            cache.state.lock().unwrap().readers.len(),
+            cache.state.lock().unwrap().metadata.len(),
             usize::from(shared)
         );
     }
@@ -4898,7 +4898,7 @@ async fn test_btree_provider_refresh_between_scan_and_open() {
     check(&in_flight, 1).await;
     drop(in_flight);
     check(&scan(), 1).await;
-    assert_eq!(cache.state.lock().unwrap().readers.len(), 2);
+    assert_eq!(cache.state.lock().unwrap().metadata.len(), 2);
     // No stable namespace: both targets must bypass shared and local caches.
     let mut isolated = scan();
     let probe = Arc::new(QueryIoProbe::default());
@@ -4909,7 +4909,7 @@ async fn test_btree_provider_refresh_between_scan_and_open() {
     }
     drop(isolated);
     assert_eq!(probe.btree_metadata_loads.load(TestOrdering::SeqCst), 3);
-    assert_eq!(cache.state.lock().unwrap().readers.len(), 2);
+    assert_eq!(cache.state.lock().unwrap().metadata.len(), 2);
 }
 
 #[tokio::test]
@@ -4963,6 +4963,6 @@ async fn test_btree_two_shards_share_one_metadata_slot_across_scans() {
         assert_eq!(probe.btree_metadata_loads.load(TestOrdering::SeqCst), opens);
         drop(scanner);
         assert_eq!(cache.retained_bytes().0, weight);
-        assert_eq!(cache.state.lock().unwrap().readers.len(), 1);
+        assert_eq!(cache.state.lock().unwrap().metadata.len(), 1);
     }
 }
