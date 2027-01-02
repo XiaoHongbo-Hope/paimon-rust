@@ -828,9 +828,10 @@ def test_rewrite_rejects_duplicate_updates_to_the_same_row(catalog):
     second = update(x=ints(70), y=ints(100))
     compact(table)
     before = table.latest_snapshot().id
-    with pytest.raises(ValueError, match='duplicate UPDATE'):
+    with pytest.raises(ValueError, match='Overlapping Data Evolution updates in one commit'):
         builder.new_commit().commit(first + second)
     assert table.latest_snapshot().id == before
+    assert rows(table) == [{'id': 0, 'x': 0, 'y': 5}, {'id': 1, 'x': 1, 'y': 5}]
 
 
 @pytest.mark.parametrize('sidecars', ['both', 'before', 'after'])

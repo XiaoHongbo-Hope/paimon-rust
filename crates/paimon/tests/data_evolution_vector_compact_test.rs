@@ -484,6 +484,26 @@ async fn same_sequence_vector_files_require_disjoint_ranges_per_field() {
             ],
         );
         message.check_from_snapshot = Some(snapshot(&table).await);
+        if field == "a" && first == 1 {
+            let before = snapshot(&table).await;
+            let error = table
+                .new_write_builder()
+                .new_commit()
+                .commit(vec![message.clone()])
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Overlapping Data Evolution updates"),
+                "{error}"
+            );
+            assert_eq!(snapshot(&table).await, before);
+
+            // Recreate a legacy snapshot written without a row-ID check so
+            // compaction still has to detect the same-sequence overlap.
+            message.check_from_snapshot = None;
+        }
         table
             .new_write_builder()
             .new_commit()
