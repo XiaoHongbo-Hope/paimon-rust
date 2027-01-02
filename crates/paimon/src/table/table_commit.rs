@@ -3472,7 +3472,7 @@ impl TableCommit {
             return Ok(());
         };
 
-        let write_ranges = self.build_row_id_write_ranges(delta_entries).await?;
+        let write_ranges = Box::pin(self.build_row_id_write_ranges(delta_entries)).await?;
         if write_ranges.is_empty() {
             return Ok(());
         }
@@ -3537,17 +3537,48 @@ impl TableCommit {
         delta_entries: &[ManifestEntry],
     ) -> Result<Vec<RowIdWriteRange>> {
         let mut ranges = Vec::new();
-        for entry in delta_entries {
+        let mut staged = Vec::new();
+        let mut deleted = HashSet::new();
+        // History checks include deletes. Only surviving additions compete for
+        // the same column at the new snapshot's sequence number.
+        for entry in delta_entries.iter().rev() {
             let Some((start, end)) = entry.file().row_id_range() else {
                 continue;
             };
             let field_ids = self.write_field_ids(entry.file()).await?;
-            if !field_ids.is_empty() {
-                ranges.push(RowIdWriteRange {
-                    start,
-                    end,
-                    field_ids,
-                });
+            if field_ids.is_empty() {
+                continue;
+            }
+            if entry.kind() == &FileKind::Delete {
+                deleted.insert(commit_file_identifier(entry));
+            } else if deleted.is_empty() || !deleted.contains(&commit_file_identifier(entry)) {
+                staged.push((entry, ranges.len()));
+            }
+            ranges.push(RowIdWriteRange {
+                start,
+                end,
+                field_ids,
+            });
+        }
+
+        staged.sort_unstable_by_key(|(_, index)| ranges[*index].start);
+        let mut last_end = HashMap::new();
+        for (entry, index) in staged {
+            let range = &ranges[index];
+            for &field_id in &range.field_ids {
+                let key = (entry.partition(), entry.bucket(), field_id);
+                if last_end
+                    .insert(key, range.end)
+                    .is_some_and(|end| end >= range.start)
+                {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Overlapping Data Evolution updates in one commit for field {field_id} at row ID {}.",
+                            range.start
+                        ),
+                        source: None,
+                    });
+                }
             }
         }
         Ok(ranges)

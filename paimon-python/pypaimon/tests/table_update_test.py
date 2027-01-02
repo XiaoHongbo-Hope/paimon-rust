@@ -1800,6 +1800,41 @@ class _StreamModeMixin(StreamModeMixin):
 class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestCase):
     """All shared update tests under batch (``BatchWriteBuilder``) semantics."""
 
+    def test_combined_prepared_updates_reject_same_column(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                table = self._create_seeded_table()
+                before_snapshot = table.snapshot_manager().get_latest_snapshot().id
+                first_builder = self._make_write_builder(table)
+                first = first_builder.new_update().update_by_arrow_with_row_id(
+                    pa.table({'_ROW_ID': [0], 'age': pa.array([26], type=pa.int32())}))
+                second_builder = self._make_write_builder(table)
+                second = second_builder.new_update().update_by_arrow_with_row_id(
+                    pa.table({'_ROW_ID': [1], 'age': pa.array([31], type=pa.int32())}))
+
+                messages = second + first if reverse else first + second
+                with self.assertRaisesRegex(ValueError, 'Overlapping Data Evolution updates'):
+                    first_builder.new_commit().commit(messages)
+
+                self.assertEqual(before_snapshot, table.snapshot_manager().get_latest_snapshot().id)
+                self.assertEqual([25, 30, 35, 40, 45],
+                                 self._read_all(table).sort_by('id')['age'].to_pylist())
+
+    def test_combined_prepared_updates_allow_disjoint_columns_or_ranges(self):
+        table = self._create_seeded_table()
+        messages = []
+        for row_id, column, value in [(0, 'age', 26), (0, 'city', 'Seattle'), (2, 'age', 36)]:
+            builder = self._make_write_builder(table)
+            messages.extend(builder.new_update().update_by_arrow_with_row_id(
+                pa.table({'_ROW_ID': [row_id], column: pa.array([value], type=self.pa_schema.field(column).type)})))
+
+        builder.new_commit().commit(messages)
+
+        rows = self._read_all(table).sort_by('id')
+        self.assertEqual([26, 30, 36, 40, 45], rows['age'].to_pylist())
+        self.assertEqual(['Seattle', 'LA', 'Chicago', 'Houston', 'Phoenix'],
+                         rows['city'].to_pylist())
+
     @pytest.mark.usefixtures("python_catalog")
     def test_update_batches_reject_same_file_and_preserve_staged_files(self):
         table = self._create_seeded_table()

@@ -74,6 +74,25 @@ class RowIdColumnConflictChecker:
     def is_empty(self):
         return len(self._write_ranges) == 0
 
+    def check_staged_updates(self, entries):
+        # Deletes participate in history checks, but only surviving additions
+        # compete for the same column in the new snapshot.
+        if any(entry.kind == 1 for entry in entries):
+            entries = merge_entries(entries)
+        additions = [entry for entry in entries
+                     if entry.kind == 0 and entry.file.first_row_id is not None and entry.file.row_count > 0]
+        last_end = {}
+        for entry in sorted(additions, key=lambda e: e.file.first_row_id):
+            file = entry.file
+            for field_id in self._write_field_ids(file):
+                key = (entry.partition, entry.bucket, field_id)
+                if key in last_end and last_end[key] >= file.first_row_id:
+                    return ValueError(
+                        f"Overlapping Data Evolution updates in one commit for field {field_id} "
+                        f"at row ID {file.first_row_id}.")
+                last_end[key] = file.first_row_id + file.row_count - 1
+        return None
+
     def conflicts_with(self, file):
         if file.first_row_id is None:
             return False
@@ -608,6 +627,10 @@ class ConflictDetection:
             self.table.schema_manager, delta_files)
         if column_checker is None or column_checker.is_empty():
             return None
+
+        conflict = column_checker.check_staged_updates(commit_entries)
+        if conflict is not None:
+            return conflict
 
         check_snapshot = self.snapshot_manager.get_snapshot_by_id(
             self._row_id_check_from_snapshot)

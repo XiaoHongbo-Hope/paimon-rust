@@ -628,6 +628,42 @@ async fn row_id_update_infers_columns_and_reuses_configuration() {
 }
 
 #[tokio::test]
+async fn combined_updates_reject_a_shared_column_before_publication() {
+    let table = evolution_table().await;
+    seed(&table).await;
+    let builder = table.new_write_builder();
+    let mut messages = builder
+        .new_update()
+        .unwrap()
+        .update_by_arrow_with_row_id(vec![matched(
+            vec![0],
+            &[("value", vec![11]), ("score", vec![101])],
+        )])
+        .await
+        .unwrap();
+    let second = builder
+        .new_update()
+        .unwrap()
+        .update_by_arrow_with_row_id(vec![matched(vec![1], &[("score", vec![202])])])
+        .await
+        .unwrap();
+    messages.extend(second);
+
+    let error = builder.new_commit().commit(messages).await.unwrap_err();
+    assert!(
+        matches!(error, paimon::Error::DataInvalid { .. }),
+        "{error}"
+    );
+    assert!(error
+        .to_string()
+        .contains("Overlapping Data Evolution updates"));
+    assert_eq!(
+        read_rows(&table).await,
+        vec![vec![1, 10, 100], vec![2, 20, 200], vec![3, 30, 300]]
+    );
+}
+
+#[tokio::test]
 async fn grouped_updates_allow_disjoint_columns_on_the_same_file() {
     let table = evolution_table().await;
     seed(&table).await;
